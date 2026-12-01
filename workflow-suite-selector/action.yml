@@ -39,6 +39,9 @@ inputs:
   selector-job:
     description: Caller job ID for this selector, always included in required-jobs
     required: true
+  allow-closed-pr:
+    description: Allow selection for a closed pull request
+    default: 'false'
   github-token:
     description: Token with read access to PR metadata and files
     default: ${{ github.token }}
@@ -60,8 +63,10 @@ runs:
         SUITE_SELECTOR_CATALOG_PATH: ${{ inputs.catalog-path }}
         SUITE_SELECTOR_BASE_BRANCH: ${{ inputs.base-branch }}
         SUITE_SELECTOR_JOB: ${{ inputs.selector-job }}
+        ALLOW_CLOSED_PR: ${{ inputs.allow-closed-pr }}
       with:
         github-token: ${{ inputs.github-token }}
+        retries: 2
         script: |
           const fs = require('node:fs');
           const path = require('node:path');
@@ -70,4 +75,5 @@ runs:
             process.env.GITHUB_WORKSPACE, process.env.SUITE_SELECTOR_CATALOG_PATH), 'utf8'));
           await select({github, context, core, catalog,
             baseBranch: process.env.SUITE_SELECTOR_BASE_BRANCH,
-            selectorJob: process.env.SUITE_SELECTOR_JOB});
+            selectorJob: process.env.SUITE_SELECTOR_JOB,
+            allowClosedPr: process.env.ALLOW_CLOSED_PR, runAttempt: process.env.GITHUB_RUN_ATTEMPT});

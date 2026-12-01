@@ -77,39 +77,67 @@ function pullNumber(context) {
   return Number(match[1]);
 }
 
-async function assertCurrent(github, repo, pr) {
-  const {data: current} = await github.rest.pulls.get({...repo, pull_number: pr.number});
-  if (current.state !== 'open' || current.head.sha !== pr.head.sha ||
-      current.base.sha !== pr.base.sha || current.base.ref !== pr.base.ref) {
-    throw new Error('PR changed during suite selection; rerun for the current PR head');
-  }
+function isClosedEventPr(pr, context, allowClosedPr, attempt) {
+  if (allowClosedPr !== 'true' || attempt !== '1' || context.eventName !== 'pull_request' ||
+      pr.state !== 'closed' || !/^[0-9a-f]{40}$/.test(pr.head.sha) ||
+      !/^[0-9a-f]{40}$/.test(pr.base.sha)) return false;
+  const repo = `${context.repo.owner}/${context.repo.repo}`;
+  const eventPr = context.payload.pull_request;
+  return pr.base.repo?.full_name === repo && eventPr.base?.repo?.full_name === repo &&
+    Boolean(pr.head.repo?.full_name) && pr.head.repo.full_name === eventPr.head?.repo?.full_name;
 }
 
-async function select({github, context, core, catalog, baseBranch, selectorJob}) {
+async function assertNoOpenHead(github, repo, sha) {
+  for (let page = 1; page <= 3; page++) {
+    const {data, headers} = await github.rest.pulls.list({...repo, state: 'open', per_page: 100, page});
+    if (data.some(pull => !/^[0-9a-f]{40}$/.test(pull?.head?.sha) || pull.head.sha === sha)) {
+      throw new Error('Cannot exclude an open PR using this head SHA; refusing to skip suites');
+    }
+    if (data.length < 100 && !headers?.link?.includes('rel="next"')) return;
+  }
+  throw new Error('Open PR inventory exceeds the verification limit; refusing to skip suites');
+}
+
+async function select({github, context, core, catalog, baseBranch, selectorJob, allowClosedPr = 'false', runAttempt}) {
   if (typeof baseBranch !== 'string' || !baseBranch.trim() || !validJob(selectorJob)) {
     throw new Error('A base-branch and valid selector-job ID are required');
   }
-  const {data: pr} = await github.rest.pulls.get({
-    ...context.repo, pull_number: pullNumber(context),
-  });
+  if (!['true', 'false'].includes(allowClosedPr)) {
+    throw new Error('allow-closed-pr must be true or false');
+  }
+  const params = {...context.repo, pull_number: pullNumber(context)};
+  const {data: pr} = await github.rest.pulls.get(params);
   // Check runs share a head SHA; another target branch must not waive this branch's tests.
   if (pr.base.ref !== baseBranch) throw new Error(`Suite selection only supports PRs targeting ${baseBranch}`);
   // pull_request runs test a merge commit; the event identifies its source head and base.
   const eventPr = context.eventName === 'pull_request' ? context.payload.pull_request : undefined;
   const headSha = eventPr ? eventPr.head?.sha : context.sha;
-  if (pr.state !== 'open' || headSha !== pr.head.sha) {
-    throw new Error('Workflow does not match the head of an open PR');
+  if (pr.number !== params.pull_number || headSha !== pr.head.sha) {
+    throw new Error('Workflow does not match the PR number and head');
   }
   if (eventPr && (eventPr.base?.sha !== pr.base.sha || eventPr.base?.ref !== pr.base.ref)) {
     throw new Error('PR base changed since this event; update the PR branch and run CI again');
   }
-  const files = await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pr.number, per_page: 100,
-  });
-  // GitHub caps this endpoint at 3,000 files. Incomplete detection must not skip tests.
-  if (files.length !== pr.changed_files) throw new Error('Incomplete PR file list');
-  const suites = selectSuites(files, catalog);
-  await assertCurrent(github, context.repo, pr);
+  let current = pr;
+  let suites;
+  if (pr.state === 'open') {
+    const files = await github.paginate(github.rest.pulls.listFiles, {...params, per_page: 100});
+    // GitHub caps this endpoint at 3,000 files. Incomplete detection must not skip tests.
+    if (files.length !== pr.changed_files) throw new Error('Incomplete PR file list');
+    suites = selectSuites(files, catalog);
+    current = (await github.rest.pulls.get(params)).data;
+    if (current.number !== pr.number || current.head.sha !== pr.head.sha ||
+        current.base.sha !== pr.base.sha || current.base.ref !== pr.base.ref) {
+      throw new Error('PR changed during suite selection; rerun for the current PR head');
+    }
+  }
+  if (current.state !== 'open') {
+    if (!isClosedEventPr(current, context, allowClosedPr, runAttempt)) {
+      throw new Error('Workflow does not match the head of an open PR or an eligible closed PR');
+    }
+    await assertNoOpenHead(github, context.repo, current.head.sha);
+    suites = selectSuites([], catalog);
+  }
 
   for (const [name, suite] of Object.entries(catalog.suites)) {
     if (suite.enabled === false) core.info(`Suite ${name} is disabled: ${suite.comment}`);
@@ -119,7 +147,8 @@ async function select({github, context, core, catalog, baseBranch, selectorJob})
     ...new Set([selectorJob, ...suites.flatMap(name => catalog.suites[name].jobs)]),
   ]));
   await core.summary.addHeading('Test suite selection')
-    .addRaw(`PR #${pr.number}, head ${pr.head.sha}: ${suites.join(', ') || 'no enabled suites affected'}`)
+    .addRaw(`PR #${pr.number}, head ${pr.head.sha}: ${current.state === 'closed' ? 'PR closed before selection finished; no work scheduled' :
+      suites.join(', ') || 'no enabled suites affected'}`)
     .write();
 }
 
