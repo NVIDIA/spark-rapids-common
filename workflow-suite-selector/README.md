@@ -5,7 +5,8 @@ Select test suites from the full PR diff and output the jobs that must pass.
 **Supported workflows:**
 
 - Normal `pull_request` events on `refs/pull/<number>/merge`. GitHub runs the merge
-  commit; the event's source head and base must match the current open PR.
+  commit. The event's source head and base must match the PR. By default, the PR
+  must stay open. See the [`allow-closed-pr` input](action.yml) for the exception.
 - `push` events on `pull-request/<number>` in the PR's base repository. The pushed
   commit must equal the current open PR head.
 

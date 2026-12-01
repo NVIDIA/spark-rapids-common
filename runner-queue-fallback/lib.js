@@ -38,10 +38,19 @@ function fail(error) {
   process.exitCode = 1;
 }
 
-function client() {
+function permitsStorage(headers) {
+  return !/\bno-store\b/i.test(headers.get('cache-control') ?? '') &&
+    !(headers.get('vary') ?? '').split(',').some(field => field.trim() === '*');
+}
+
+function client({conditionalPolling = false} = {}) {
   const token = input('github-token');
   const root = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`;
+  const snapshots = new Map();
   return async (path, method = 'GET', body, deadline = Infinity) => {
+    const poll = conditionalPolling && method === 'GET' &&
+      (path.startsWith('/commits/') || /^\/actions\/runs\/\d+(?:\/attempts\/\d+\/jobs\?[^#]+)?$/.test(path));
+    const previous = poll ? snapshots.get(path) : undefined;
     const retrySafe = method === 'GET' || path.endsWith('/cancel');
     const deadlineError = () => Object.assign(
       new Error(`GitHub ${method} ${path}: request deadline exhausted; no further API retry`),
@@ -60,6 +69,7 @@ function client() {
             'X-GitHub-Api-Version': '2026-03-10',
             'Content-Type': 'application/json',
             'User-Agent': 'runner-queue-fallback',
+            ...(previous && {'If-None-Match': previous.etag}),
           },
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.timeout(Math.max(1, Math.min(15000, budgetRemaining))),
@@ -67,8 +77,24 @@ function client() {
         });
         const text = await response.text();
         if (Date.now() > deadline) throw deadlineError();
+        const etag = response.headers.get('etag');
+        if (response.status === 304 && previous) {
+          const matches = etag === null || etag.replace(/^W\//, '') === previous.etag.replace(/^W\//, '');
+          if (!matches || !permitsStorage(response.headers)) snapshots.delete(path);
+          if (matches) return JSON.parse(previous.text);
+        }
         if (response.ok) {
           const result = text.trim() ? JSON.parse(text) : null;
+          if (poll) {
+            snapshots.delete(path);
+            if (response.status === 200 && result !== null && Buffer.byteLength(text) <= 256 * 1024 &&
+                /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag ?? '') &&
+                permitsStorage(response.headers)) {
+              // Only reuse bytes when GitHub validates them. Do not retain large commits or old workers.
+              snapshots.set(path, {etag, text});
+              if (snapshots.size > 8) snapshots.delete(snapshots.keys().next().value);
+            }
+          }
           if (attempt) console.log(`GitHub ${method} ${path}: recovered on attempt ${attempt + 1}`);
           return result;
         }

@@ -76,6 +76,8 @@ jobs:
           package-manager-cache: false
       - name: Test image tooling without registry access
         run: node --test resolve-toolchain-config/test/*.test.js container-image/test/*.test.js ghcr-cleanup/test/*.test.js
+      - name: Test workflow suite selection with mocked PRs
+        run: node --test workflow-suite-selector/test/*.test.js
 
   runner-fallback:
     name: Runner fallback tests

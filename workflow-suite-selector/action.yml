@@ -15,7 +15,7 @@
 name: Workflow suite selector
 description: Select required jobs for pull_request or a copied PR-head push
 # Supports normal pull_request merge refs and push events on pull-request/<number>.
-# Checks the current open PR head, plus the event base for pull_request runs.
+# Checks the PR head, plus the event base for pull_request runs.
 # The caller authorizes CI execution; this action does not check review/comment approval.
 # Checkout github.sha first; grant contents: read and pull-requests: read.
 # The caller owns the catalog: shared_paths affect every enabled suite,
@@ -39,6 +39,9 @@ inputs:
   selector-job:
     description: Caller job ID for this selector, always included in required-jobs
     required: true
+  allow-closed-pr:
+    description: Allow a matching closed pull request to require only the selector
+    default: 'false'
   github-token:
     description: Token with read access to PR metadata and files
     default: ${{ github.token }}
@@ -60,6 +63,7 @@ runs:
         SUITE_SELECTOR_CATALOG_PATH: ${{ inputs.catalog-path }}
         SUITE_SELECTOR_BASE_BRANCH: ${{ inputs.base-branch }}
         SUITE_SELECTOR_JOB: ${{ inputs.selector-job }}
+        ALLOW_CLOSED_PR: ${{ inputs.allow-closed-pr }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
@@ -70,4 +74,5 @@ runs:
             process.env.GITHUB_WORKSPACE, process.env.SUITE_SELECTOR_CATALOG_PATH), 'utf8'));
           await select({github, context, core, catalog,
             baseBranch: process.env.SUITE_SELECTOR_BASE_BRANCH,
-            selectorJob: process.env.SUITE_SELECTOR_JOB});
+            selectorJob: process.env.SUITE_SELECTOR_JOB,
+            allowClosedPr: process.env.ALLOW_CLOSED_PR, runAttempt: process.env.GITHUB_RUN_ATTEMPT});

@@ -329,7 +329,10 @@ and policies are unaffected.
   child ID, observed status, elapsed time since dispatch and next polling interval;
   completion logs explicitly say polling has finished. Keep the example's single active
   coordinator initially, or explicitly bound parallel coordinators as above; tokens
-  share a repository API quota. Reads and cancellation honor
+  share a repository API quota. The coordinator still checks GitHub on every poll.
+  When GitHub supplies an ETag for a run, its jobs or a commit, an authenticated
+  [not-modified response does not consume primary quota](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
+  Reads and cancellation honor
   rate-limit reset/Retry-After headers with at most two retries of at most one minute
   each. Network/timeouts, malformed JSON, HTTP 408 and HTTP 5xx responses also get
   at most two retries for reads/cancellation, normally after 5s and 10s. Dispatch
