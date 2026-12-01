@@ -165,6 +165,43 @@ test('checks additional open PR pages and refuses to skip when the read budget i
   }
 });
 
+test('a full third page requires explicit terminal pagination and no matching head', async t => {
+  const pulls = Array.from({length: 301}, (_, i) => ({head: {sha: i.toString(16).padStart(40, '0')}}));
+  const link = (page, rel) => `<https://api.github.com/repos/acme/project/pulls?page=${page}>; rel="${rel}"`;
+  const prev = link(2, 'prev'), first = link(1, 'first');
+  for (const [name, count, lastLink, outcome] of [
+    ['299 open PRs', 299, undefined, 'ok'],
+    ['300 with prev', 300, prev, 'ok'],
+    ['300 with first', 300, first, 'ok'],
+    ['300 with both backwards links', 300, `${prev}, ${first}`, 'ok'],
+    ['301 with next', 301, `${prev}, ${link(4, 'next')}`, 'limit'],
+    ['missing header', 300, undefined, 'limit'],
+    ['malformed additional link', 300, `${prev}, broken`, 'limit'],
+    ['collision on last row', 300, prev, 'collision'],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture();
+      let requests = 0;
+      f.args.github.rest.pulls.list = async ({page, per_page}) => {
+        assert.equal(page, ++requests);
+        assert.ok(page <= 3);
+        const data = pulls.slice((page - 1) * per_page, Math.min(page * per_page, count));
+        if (outcome === 'collision' && page === 3) data[data.length - 1] = open;
+        const header = page === 3 ? lastLink : link(page + 1, 'next');
+        return {data, headers: header ? {link: header} : {}};
+      };
+      if (outcome === 'ok') {
+        await f.run();
+        assert.deepEqual(f.outputs, {suites: [], 'required-jobs': ['select']});
+      } else {
+        await assert.rejects(f.run(), outcome === 'limit' ? /verification limit/ : /open PR using this head SHA/);
+        assert.deepEqual(f.outputs, {});
+      }
+      assert.equal(requests, 3);
+    });
+  }
+});
+
 test('native event fork or missing base does not qualify even when API says same repository', async () => {
   for (const change of [p => {p.head.repo.full_name = 'other/project';}, p => {delete p.base.sha;}]) {
     const f = fixture();

@@ -93,7 +93,10 @@ async function assertNoOpenHead(github, repo, sha) {
     if (data.some(pull => !/^[0-9a-f]{40}$/.test(pull?.head?.sha) || pull.head.sha === sha)) {
       throw new Error('Cannot exclude an open PR using this head SHA; refusing to skip suites');
     }
-    if (data.length < 100 && !headers?.link?.includes('rel="next"')) return;
+    const link = headers?.link;
+    if (data.length < 100 && !link?.includes('rel="next"')) return;
+    if (page > 1 && data.length === 100 && link?.split(',').every(part =>
+      /^\s*<[^>]+>;\s*rel="(?:prev|first)"\s*$/.test(part))) return;
   }
   throw new Error('Open PR inventory exceeds the verification limit; refusing to skip suites');
 }
