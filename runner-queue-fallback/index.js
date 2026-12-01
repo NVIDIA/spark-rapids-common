@@ -146,7 +146,7 @@ async function main() {
   if (!workload || Array.isArray(workload) || typeof workload !== 'object') {
     throw new Error('workload must be a JSON object');
   }
-  const api = client();
+  const api = client({conditionalPolling: true});
   const parentId = process.env.GITHUB_RUN_ID;
   const parentAttempt = process.env.GITHUB_RUN_ATTEMPT;
   const workflowSha = (await api(`/commits/${encodeURIComponent(workflowRef)}`)).sha;

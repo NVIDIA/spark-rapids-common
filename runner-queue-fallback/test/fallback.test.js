@@ -1489,6 +1489,93 @@ test('GET rate limiting backs off while keeping dispatch single-shot', {timeout:
   assert.equal(f.runs.length, 1);
 });
 
+const validator = request => new Headers(request.headers).get('if-none-match');
+
+test('conditional polls return fresh data after each revalidation', async t => {
+  const f = fixture(t);
+  const api = require('../lib').client({conditionalPolling: true});
+  const path = '/actions/runs/7/attempts/1/jobs?per_page=100';
+  const tagged = (name, etag) => Response.json({jobs: [{name}]}, {headers: {etag}});
+  const responses = [
+    tagged('queued', 'W/"first"'), new Response(null, {status: 304}), new Response(null, {status: 304}),
+    tagged('running', '"second"'), new Response(null, {status: 304, headers: {etag: 'W/"second"'}}),
+    new Response(null, {status: 304, headers: {etag: '"different"'}}),
+  ];
+  f.beforeRequest = () => responses.shift();
+  (await api(path)).jobs[0].name = 'caller mutation';
+  const second = await api(path);
+  assert.equal(second.jobs[0].name, 'queued');
+  second.jobs.pop();
+  assert.deepEqual((await api(path)).jobs, [{name: 'queued'}]);
+  assert.deepEqual((await api(path)).jobs, [{name: 'running'}]);
+  assert.deepEqual((await api(path)).jobs, [{name: 'running'}]);
+  await assert.rejects(api(path), {status: 304});
+  assert.deepEqual(f.requests.map(validator), [null, 'W/"first"', 'W/"first"', 'W/"first"', '"second"', '"second"']);
+});
+
+test('conditional polls isolate response validators by query, client and method', async t => {
+  const f = fixture(t);
+  const {client} = require('../lib');
+  const path = '/actions/runs/7/attempts/1/jobs?per_page=100&page=1';
+  const api = client({conditionalPolling: true});
+  f.beforeRequest = () => Response.json({jobs: []}, {headers: {etag: '"jobs"'}});
+  await api(path);
+  const unconditional = client();
+  await unconditional(path);
+
+  f.beforeRequest = () => new Response(null, {status: 304});
+  await assert.rejects(api(path.replace('&page=1', '&page=2')), {status: 304});
+  await assert.rejects(unconditional(path), {status: 304});
+  process.env['INPUT_GITHUB-TOKEN'] = 'another-test-token';
+  await assert.rejects(client({conditionalPolling: true})(path), {status: 304});
+  f.beforeRequest = () => new Response(null, {status: 403});
+  await assert.rejects(api(path), {status: 403});
+  f.beforeRequest = () => new Response(null, {status: 304});
+  await assert.rejects(api(path, 'POST', {}), {status: 304});
+  assert.deepEqual(f.requests.map(validator), [null, null, null, null, null, '"jobs"', null]);
+});
+
+test('a response that cannot be cached retires the previous validator', async t => {
+  const f = fixture(t);
+  const api = require('../lib').client({conditionalPolling: true});
+  const path = '/actions/runs/7';
+  for (const response of [
+    Response.json(f.parent),
+    Response.json(f.parent, {headers: {etag: 'invalid'}}),
+    Response.json(f.parent, {headers: {etag: '"private"', 'cache-control': 'private, no-store'}}),
+    Response.json(f.parent, {headers: {etag: '"varying"', vary: '*'}}),
+    Response.json({large: '\u20ac'.repeat(100 * 1024)}, {headers: {etag: '"large"'}}),
+    new Response(null, {status: 304, headers: {'cache-control': 'no-store'}}),
+    new Response(null, {status: 304, headers: {vary: '*'}}),
+  ]) {
+    const start = f.requests.length;
+    f.beforeRequest = () => Response.json(f.parent, {headers: {etag: '"old"'}});
+    await api(path);
+    f.beforeRequest = () => response;
+    await api(path);
+    f.beforeRequest = () => new Response(null, {status: 304});
+    await assert.rejects(api(path), {status: 304});
+    assert.deepEqual(f.requests.slice(start).map(validator), [null, '"old"', null]);
+  }
+});
+
+test('coordinator observes parent cancellation after an unchanged poll', async t => {
+  const f = fixture(t);
+  const parentPath = '/actions/runs/7';
+  let reads = 0;
+  f.beforeRequest = request => {
+    if (request.route !== parentPath) return;
+    reads++;
+    if (reads === 1) return Response.json(f.parent, {headers: {etag: '"active"'}});
+    if (reads === 2) return new Response(null, {status: 304});
+    return Response.json({...f.parent, status: 'completed', conclusion: 'cancelled'}, {headers: {etag: '"done"'}});
+  };
+  assert.equal(await f.run(), 1);
+  assert.match(f.errors.join('\n'), /Parent run is no longer active/);
+  assert.deepEqual(f.requests.filter(r => r.route === parentPath).map(validator), [null, '"active"', '"active"']);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+});
+
 for (const delay of ['identity', 'run 404', 'jobs 404', 'empty jobs']) {
   test(`startup metadata recovers: ${delay}`, {timeout: 5000}, async t => {
     const f = fixture(t);
