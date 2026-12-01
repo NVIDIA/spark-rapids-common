@@ -40,7 +40,7 @@ inputs:
     description: Caller job ID for this selector, always included in required-jobs
     required: true
   allow-closed-pr:
-    description: Allow selection for a closed pull request
+    description: Return only the selector job for an eligible closed pull request
     default: 'false'
   github-token:
     description: Token with read access to PR metadata and files
