@@ -41,7 +41,7 @@ function fixture(reads = [closed], event = 'pull_request') {
       return files;
     },
   };
-  const core = {setOutput(key, val) { outputs[key] = JSON.parse(val); },
+  const core = {info() {}, setOutput(key, val) { outputs[key] = JSON.parse(val); },
     summary: {addHeading() {return this;}, addRaw(text) {this.text = text; return this;}, write() {}}};
   const args = {context, github, core, catalog, baseBranch: open.base.ref, selectorJob: 'select',
     allowClosedPr: 'true', runAttempt: '1'};
@@ -66,6 +66,40 @@ for (const event of ['pull_request', 'push']) {
     await f.run();
     assert.deepEqual(f.outputs, {suites: ['unit'], 'required-jobs': ['select', 'test']});
     assert.deepEqual(f.fetched, ['get', 'files', 'get']);
+  });
+
+  test(`${event}: default selection on ordinary open PR diffs`, async t => {
+    for (const [name, file, selected, disabled = false] of [
+      ['unrelated file', {filename: 'other/file'}, false],
+      ['excluded documentation', {filename: 'src/README.md'}, false],
+      ['rename out of suite', {filename: 'other/file', previous_filename: 'src/file', status: 'renamed'}, true],
+      ['rename into suite', {filename: 'src/file', previous_filename: 'other/file', status: 'renamed'}, true],
+      ['deleted source', {filename: 'src/file', status: 'removed'}, true],
+      ['disabled suite', {filename: 'src/file'}, false, true],
+    ]) {
+      await t.test(name, async () => {
+        const f = fixture([open, open], event);
+        delete f.args.allowClosedPr;
+        f.files[0] = file;
+        const unit = {...catalog.suites.unit, exclude_paths: ['**/*.md']};
+        if (disabled) Object.assign(unit, {enabled: false, comment: 'Disabled in fixture'});
+        f.args.catalog = {suites: {unit}};
+        await f.run();
+        assert.deepEqual(f.outputs, {suites: selected ? ['unit'] : [],
+          'required-jobs': selected ? ['select', 'test'] : ['select']});
+        assert.deepEqual(f.fetched, ['get', 'files', 'get']);
+      });
+    }
+  });
+
+  test(`${event}: a changed open PR revision fails without outputs`, async () => {
+    for (const key of ['head', 'base']) {
+      const changed = {...open, [key]: {...open[key], sha: 'd'.repeat(40)}};
+      const f = fixture([open, changed], event);
+      delete f.args.allowClosedPr;
+      await assert.rejects(f.run(), /PR changed during suite selection/);
+      assert.deepEqual(f.outputs, {});
+    }
   });
 }
 
@@ -149,57 +183,47 @@ test('waiver requires successful enumeration and no open PR sharing the SHA, on 
   }
 });
 
-test('checks additional open PR pages and refuses to skip when the read budget is exhausted', async () => {
-  const fullPage = Array(100).fill({head: branch('other', 'e')});
-  for (const [pages, ok] of [[[fullPage, []], true], [[fullPage, [open]], false],
-    [[fullPage, fullPage, fullPage], false]]) {
+test('requires a single complete page of open PRs', async () => {
+  for (const [size, headers, ok] of [
+    [0, {}, true], [99, {}, true], [100, {}, false], [99, undefined, false],
+    [1, {link: '<https://api.github.com/pulls?page=2>; rel="next"'}, false],
+    [0, {link: 'malformed'}, false],
+  ]) {
     const f = fixture();
-    let count = 0;
-    f.args.github.rest.pulls.list = async ({page}) => {
-      assert.equal(page, ++count);
-      return {data: pages[page - 1], headers: {}};
+    let calls = 0;
+    f.args.github.rest.pulls.list = async params => {
+      calls++;
+      assert.deepEqual(params, {...repo, state: 'open', per_page: 100, page: 1});
+      return {data: Array(size).fill({head: branch('other', 'e')}), headers};
     };
-    if (ok) await f.run();
-    else await assert.rejects(f.run(), /refusing to skip suites/);
-    assert.equal(count, pages.length);
+    if (ok) {
+      await f.run();
+      assert.deepEqual(f.outputs, {suites: [], 'required-jobs': ['select']});
+    } else {
+      await assert.rejects(f.run(), /refusing to skip suites/);
+      assert.deepEqual(f.outputs, {});
+    }
+    assert.equal(calls, 1);
   }
 });
 
-test('a full third page requires explicit terminal pagination and no matching head', async t => {
-  const pulls = Array.from({length: 301}, (_, i) => ({head: {sha: i.toString(16).padStart(40, '0')}}));
-  const link = (page, rel) => `<https://api.github.com/repos/acme/project/pulls?page=${page}>; rel="${rel}"`;
-  const prev = link(2, 'prev'), first = link(1, 'first');
-  for (const [name, count, lastLink, outcome] of [
-    ['299 open PRs', 299, undefined, 'ok'],
-    ['300 with prev', 300, prev, 'ok'],
-    ['300 with first', 300, first, 'ok'],
-    ['300 with both backwards links', 300, `${prev}, ${first}`, 'ok'],
-    ['301 with next', 301, `${prev}, ${link(4, 'next')}`, 'limit'],
-    ['missing header', 300, undefined, 'limit'],
-    ['malformed additional link', 300, `${prev}, broken`, 'limit'],
-    ['collision on last row', 300, prev, 'collision'],
-  ]) {
-    await t.test(name, async () => {
-      const f = fixture();
-      let requests = 0;
-      f.args.github.rest.pulls.list = async ({page, per_page}) => {
-        assert.equal(page, ++requests);
-        assert.ok(page <= 3);
-        const data = pulls.slice((page - 1) * per_page, Math.min(page * per_page, count));
-        if (outcome === 'collision' && page === 3) data[data.length - 1] = open;
-        const header = page === 3 ? lastLink : link(page + 1, 'next');
-        return {data, headers: header ? {link: header} : {}};
-      };
-      if (outcome === 'ok') {
-        await f.run();
-        assert.deepEqual(f.outputs, {suites: [], 'required-jobs': ['select']});
-      } else {
-        await assert.rejects(f.run(), outcome === 'limit' ? /verification limit/ : /open PR using this head SHA/);
-        assert.deepEqual(f.outputs, {});
-      }
-      assert.equal(requests, 3);
-    });
-  }
+test('a same-head sibling moving from row 101 to row 100 cannot waive tests', async () => {
+  const f = fixture();
+  const pulls = Array.from({length: 102}, (_, i) => ({number: 200 + i,
+    head: {sha: i.toString(16).padStart(40, '0')}}));
+  const sibling = pulls[100];
+  sibling.head.sha = open.head.sha;
+  const pages = [];
+  f.args.github.rest.pulls.list = async ({page, per_page}) => {
+    pages.push(page);
+    const data = pulls.slice((page - 1) * per_page, page * per_page);
+    if (page === 1) pulls.shift();
+    return {data, headers: page === 1 ? {link: '<https://api.github.com/pulls?page=2>; rel="next"'} : {}};
+  };
+  await assert.rejects(f.run(), /refusing to skip suites/);
+  assert.equal(pulls[99], sibling);
+  assert.deepEqual(pages, [1]);
+  assert.deepEqual(f.outputs, {});
 });
 
 test('native event fork or missing base does not qualify even when API says same repository', async () => {

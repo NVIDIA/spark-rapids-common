@@ -88,17 +88,13 @@ function isClosedEventPr(pr, context, allowClosedPr, attempt) {
 }
 
 async function assertNoOpenHead(github, repo, sha) {
-  for (let page = 1; page <= 3; page++) {
-    const {data, headers} = await github.rest.pulls.list({...repo, state: 'open', per_page: 100, page});
-    if (data.some(pull => !/^[0-9a-f]{40}$/.test(pull?.head?.sha) || pull.head.sha === sha)) {
-      throw new Error('Cannot exclude an open PR using this head SHA; refusing to skip suites');
-    }
-    const link = headers?.link;
-    if (data.length < 100 && !link?.includes('rel="next"')) return;
-    if (page > 1 && data.length === 100 && link?.split(',').every(part =>
-      /^\s*<[^>]+>;\s*rel="(?:prev|first)"\s*$/.test(part))) return;
+  const {data, headers} = await github.rest.pulls.list({...repo, state: 'open', per_page: 100, page: 1});
+  if (!Array.isArray(data) || data.length >= 100 || !headers || Object.hasOwn(headers, 'link')) {
+    throw new Error('Open PR inventory not confirmed in one page; refusing to skip suites');
   }
-  throw new Error('Open PR inventory exceeds the verification limit; refusing to skip suites');
+  if (data.some(pull => !/^[0-9a-f]{40}$/.test(pull?.head?.sha) || pull.head.sha === sha)) {
+    throw new Error('Cannot exclude an open PR using this head SHA; refusing to skip suites');
+  }
 }
 
 async function select({github, context, core, catalog, baseBranch, selectorJob, allowClosedPr = 'false', runAttempt}) {

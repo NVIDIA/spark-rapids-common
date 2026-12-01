@@ -15,7 +15,7 @@
 name: Workflow suite selector
 description: Select required jobs for pull_request or a copied PR-head push
 # Supports normal pull_request merge refs and push events on pull-request/<number>.
-# Checks the current open PR head, plus the event base for pull_request runs.
+# Checks the PR head, plus the event base for pull_request runs.
 # The caller authorizes CI execution; this action does not check review/comment approval.
 # Checkout github.sha first; grant contents: read and pull-requests: read.
 # The caller owns the catalog: shared_paths affect every enabled suite,
@@ -40,7 +40,7 @@ inputs:
     description: Caller job ID for this selector, always included in required-jobs
     required: true
   allow-closed-pr:
-    description: Return only the selector job for an eligible closed pull request
+    description: Allow a matching closed pull request to require only the selector
     default: 'false'
   github-token:
     description: Token with read access to PR metadata and files
@@ -66,7 +66,6 @@ runs:
         ALLOW_CLOSED_PR: ${{ inputs.allow-closed-pr }}
       with:
         github-token: ${{ inputs.github-token }}
-        retries: 2
         script: |
           const fs = require('node:fs');
           const path = require('node:path');
