@@ -288,9 +288,9 @@ and policies are unaffected.
   failures caused by unrelated changes to `main`. `pinned-after-start` only exempts
   an allocated worker from later source-ref checks; it does not change approval,
   the startup guard, workflow-definition checks or cleanup.
-- Before its first dispatch, the coordinator allows up to two minutes for the
-  parent's initial queued/requested/pending state or HTTP 404 to become visible as
-  active, polling every five seconds. The worker guard uses the same initial check
+- Before its first dispatch, the coordinator allows up to two minutes for a parent
+  initially reported as `queued`, `requested`, `pending`, `waiting`, or HTTP 404 to
+  become `in_progress`, polling every five seconds. The worker guard uses the same initial check
   before allowing workload code. Run ID and attempt must match; terminal or unknown
   states fail immediately. After confirmation, the coordinator never renews this
   grace. Requests and API retries share the startup deadline; logs show expected

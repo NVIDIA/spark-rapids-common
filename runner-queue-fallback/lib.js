@@ -187,7 +187,7 @@ async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadli
       }
       // Grace applies only before confirmation, never to identity drift or a terminal result.
       if (!startupDeadline || !sameIdentity || actual.conclusion !== null ||
-          !['queued', 'requested', 'pending'].includes(actual.status)) {
+          !['queued', 'requested', 'pending', 'waiting'].includes(actual.status)) {
         throw new Error('Parent run is no longer active at the expected attempt; ' +
           `expected ${JSON.stringify(expected)}; actual ${lastObservation}`);
       }
