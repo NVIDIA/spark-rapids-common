@@ -24,6 +24,8 @@ and the old `includeDescendantShims` field are not supported. Only `spark` and
 `carryForward` are accepted; unknown fields are errors. Sources whose package
 path contains a versioned `sparkNNN` component must use `carryForward:"none"`
 so a later shim cannot select both versions' providers.
+Versioned source directories and package segments accept three or four digits
+before an optional vendor suffix.
 
 A patch release normally adds a graph edge to the preceding patch and an exact
 version-identity source; `sameMinor` sources then arrive without annotation

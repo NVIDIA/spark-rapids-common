@@ -327,6 +327,28 @@ class SourceToolsTest(unittest.TestCase):
         self.assertEqual(resolve_sources(graph, variants, '406')[logical].physical_path,
                          str(base))
 
+    def test_versioned_source_root_buildver_width(self):
+        cases = [('359', True), ('3510', True), ('350db143', True), ('3510db143', True),
+                 ('35', False), ('35100', False), ('35100db143', False)]
+        for target, recognized in cases:
+            with self.subTest(target=target):
+                module = self.root / target
+                source = module / 'src/main' / ('spark' + target) / 'scala/pkg/Value.scala'
+                source.parent.mkdir(parents=True)
+                source.write_text('/*** spark-rapids-shim-json-lines\n'
+                                  '{"spark":["' + target + '"],"carryForward":"none"}\n'
+                                  'spark-rapids-shim-json-lines ***/\npackage pkg\nclass Value\n')
+                expected = {str(source)} if recognized else set()
+                variants, skipped = scan_module_sources(str(module), {target: None})
+                self.assertFalse(skipped)
+                self.assertEqual({variant.physical_path for variant in variants}, expected)
+                self.assertEqual(discover_shim_modules(str(module)),
+                                 [str(module)] if recognized else [])
+                generated = self.root / ('generated_' + target)
+                selected = generate_sources(str(module), str(generated), {target: None}, target)
+                self.assertEqual({item.physical_path for item in selected.values()}, expected)
+                self.assertEqual((generated / 'main/scala/pkg/Value.scala').exists(), recognized)
+
     def test_multi_digit_patch_scanning_inheritance_and_generation(self):
         graph = {'359': None, '3510': '359', '3510db': '3510', '400': '3510'}
         base = self.source('359', 'Shared.scala',
