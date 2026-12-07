@@ -18,7 +18,8 @@ descendants in the same Spark major/minor release line; for example, 404 reaches
 405 but not 411, even if 411 inherits 404. `all` applies to every descendant.
 All scopes follow the explicit `shim.source.inherits` graph, and a nearer
 source variant takes precedence. The major/minor line comes from the first two
-digits of the three-digit Spark buildver. Scalar and object-form Spark selectors
+digits of the Spark buildver, with the remaining digits encoding the patch (for
+example, `3510` is Spark 3.5.10). Scalar and object-form Spark selectors
 and the old `includeDescendantShims` field are not supported. Only `spark` and
 `carryForward` are accepted; unknown fields are errors. Sources whose package
 path contains a versioned `sparkNNN` component must use `carryForward:"none"`

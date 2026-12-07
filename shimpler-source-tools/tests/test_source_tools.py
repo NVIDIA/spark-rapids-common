@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shimpler_source_graph import load_source_graph, source_lineage, validate_source_graph
 from shimpler_source_generator import generate_sources
-from shimpler_source_resolver import (candidate_inherited_sources, resolve_sources,
+from shimpler_source_resolver import (candidate_inherited_sources, discover_shim_modules, resolve_sources,
                                       scan_module_sources, validate_legacy_shadow)
 from shimpler_source_selectors import parse_selector_line, selector_membership
 
@@ -326,6 +326,40 @@ class SourceToolsTest(unittest.TestCase):
                          str(override))
         self.assertEqual(resolve_sources(graph, variants, '406')[logical].physical_path,
                          str(base))
+
+    def test_multi_digit_patch_scanning_inheritance_and_generation(self):
+        graph = {'359': None, '3510': '359', '3510db': '3510', '400': '3510'}
+        base = self.source('359', 'Shared.scala',
+                           '{"spark":["359"],"carryForward":"sameMinor"}')
+        provider = self.source('3510', 'spark3510/Provider.scala',
+                               '{"spark":["3510"],"carryForward":"none"}')
+        variants, skipped = scan_module_sources(str(self.module), graph)
+        self.assertFalse(skipped)
+        self.assertEqual(discover_shim_modules(str(self.root)), [str(self.module)])
+        generated = self.root / 'generated'
+        selected = generate_sources(str(self.module), str(generated), graph, '3510')
+        self.assertEqual({item.physical_path for item in selected.values()},
+                         {str(base), str(provider)})
+        self.assertEqual((generated / 'main/scala/pkg/spark3510/Provider.scala').resolve(),
+                         provider)
+        self.assertEqual({item.physical_path for item in
+                          resolve_sources(graph, variants, '3510db').values()}, {str(base)})
+        self.assertFalse(resolve_sources(graph, variants, '400'))
+
+    def test_multi_digit_patch_package_paths_stay_exact(self):
+        graph = {'3510': None, '3511': '3510'}
+        for carry_forward in ('sameMinor', 'all'):
+            with self.subTest(carry_forward=carry_forward):
+                self.source('3510', 'spark3510/Provider.scala',
+                            '{"spark":["3510"],"carryForward":"' + carry_forward + '"}')
+                with self.assertRaisesRegex(ValueError, 'versioned source paths require'):
+                    scan_module_sources(str(self.module), graph)
+
+    def test_multi_digit_patch_introduction_stops_at_next_minor(self):
+        graph = {'3510': None, '3511': '3510', '400': '3510'}
+        selector = parse_selector_line('{"spark":["3510"],"carryForward":"sameMinor"}',
+                                       graph)
+        self.assertEqual(selector_membership(graph, selector), {'3510', '3511'})
 
     def test_same_minor_accepts_vendor_suffixed_build_targets(self):
         graph = {'404': None, '405': '404', '405db': '405',
