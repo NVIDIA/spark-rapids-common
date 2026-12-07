@@ -562,7 +562,7 @@ for (const status of [403, 404, 503]) {
 
 for (const entry of ['../index', '../guard/index']) {
   const caller = entry === '../index' ? 'coordinator' : 'worker guard';
-  for (const status of ['queued', 'requested', 'pending', 'HTTP 404']) {
+  for (const status of ['queued', 'requested', 'pending', 'waiting', 'HTTP 404']) {
     test(`${caller} waits for initial parent ${status}`, {timeout: 5000}, async t => {
       const f = fixture(t);
       if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
@@ -589,7 +589,7 @@ for (const entry of ['../index', '../guard/index']) {
     });
   }
 
-  for (const status of ['queued', 'HTTP 404']) {
+  for (const status of ['queued', 'waiting', 'HTTP 404']) {
     test(`${caller} bounds persistent initial parent ${status}`, {timeout: 5000}, async t => {
       const f = fixture(t);
       if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
@@ -606,7 +606,7 @@ for (const entry of ['../index', '../guard/index']) {
       assert.equal(f.runs.length, 0);
       assert.match(f.errors.join('\n'), /startup visibility 120s\/120s; expected/);
       assert.match(f.errors.join('\n'), /confirmation timed out; no dispatch or workload allowed/);
-      assert.ok(f.errors[0].includes(status === 'HTTP 404' ? 'HTTP 404' : '"status":"queued"'));
+      assert.ok(f.errors[0].includes(status === 'HTTP 404' ? 'HTTP 404' : `"status":"${status}"`));
       assert.equal(f.state(), null);
     });
   }
@@ -620,7 +620,9 @@ for (const entry of ['../index', '../guard/index']) {
     ['missing attempt', {run_attempt: undefined}],
     ['missing run', {id: undefined}],
     ['missing conclusion', {conclusion: undefined}],
-    ['approval wait', {status: 'waiting'}],
+    ['waiting on another attempt', {status: 'waiting', run_attempt: 2}],
+    ['waiting without a conclusion field', {status: 'waiting', conclusion: undefined}],
+    ['unknown status', {status: 'unknown'}],
   ]) {
     test(`${caller} immediately rejects ${name} parent`, {timeout: 5000}, async t => {
       const f = fixture(t);
@@ -662,7 +664,7 @@ for (const entry of ['../index', '../guard/index']) {
   });
 }
 
-for (const status of ['queued', 'requested', 'pending', 'HTTP 404']) {
+for (const status of ['queued', 'requested', 'pending', 'waiting', 'HTTP 404']) {
   test(`confirmed parent ${status} stops without renewed startup grace`, {timeout: 5000}, async t => {
     const f = fixture(t);
     f.beforeRequest = request => {
