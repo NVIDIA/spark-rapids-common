@@ -1,1 +1,3 @@
 * @NVIDIA/sparkrapids-cicd-codeowners
+/shimpler-source-tools/ @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-cicd-codeowners
+/spark-home-deps/ @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-cicd-codeowners
