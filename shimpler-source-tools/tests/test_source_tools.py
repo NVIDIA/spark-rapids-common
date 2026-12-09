@@ -349,6 +349,33 @@ class SourceToolsTest(unittest.TestCase):
                 self.assertEqual({item.physical_path for item in selected.values()}, expected)
                 self.assertEqual((generated / 'main/scala/pkg/Value.scala').exists(), recognized)
 
+    def test_multi_digit_patch_selector_lines_use_string_order(self):
+        graph = {'359': None, '3510': '359'}
+        selectors = ['{"spark":["3510"],"carryForward":"none"}',
+                     '{"spark":["359"],"carryForward":"all"}']
+        source = self.source('3510', 'Value.scala', '\n'.join(selectors))
+        variants, skipped = scan_module_sources(str(self.module), graph)
+        self.assertFalse(skipped)
+        self.assertEqual([selector.targets for selector in variants[0].selectors],
+                         [('3510',), ('359',)])
+        for target in graph:
+            selected = resolve_sources(graph, variants, target)
+            self.assertEqual(selected['src/main/scala/pkg/Value.scala'].physical_path,
+                             str(source))
+
+        self.source('3510', 'Value.scala', '\n'.join(reversed(selectors)))
+        with self.assertRaisesRegex(ValueError, 'shim selectors must be unique and sorted'):
+            scan_module_sources(str(self.module), graph)
+
+    def test_same_minor_rejects_build_targets_outside_three_or_four_digits(self):
+        for target in ('35', '35100', '35db143', '35100db143'):
+            with self.subTest(target=target):
+                graph = {target: None}
+                selector = parse_selector_line(
+                    '{"spark":["' + target + '"],"carryForward":"sameMinor"}', graph)
+                with self.assertRaisesRegex(ValueError, 'three or four digits: ' + target):
+                    selector_membership(graph, selector)
+
     def test_multi_digit_patch_scanning_inheritance_and_generation(self):
         graph = {'359': None, '3510': '359', '3510db': '3510', '400': '3510'}
         base = self.source('359', 'Shared.scala',

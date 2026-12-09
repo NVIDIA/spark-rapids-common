@@ -25,7 +25,8 @@ and the old `includeDescendantShims` field are not supported. Only `spark` and
 path contains a versioned `sparkNNN` component must use `carryForward:"none"`
 so a later shim cannot select both versions' providers.
 Versioned source directories and package segments accept three or four digits
-before an optional vendor suffix.
+before an optional vendor suffix. Selector lines are ordered by their lowest
+target compared as a string, so `3510` sorts before `359`.
 
 A patch release normally adds a graph edge to the preceding patch and an exact
 version-identity source; `sameMinor` sources then arrive without annotation
