@@ -632,6 +632,12 @@ class SourceToolsTest(unittest.TestCase):
                                             'carryForward none'):
             scan_module_sources(str(self.module), self.graph)
 
+    def test_range_selector_rejected_in_main_scope(self):
+        self.source('330', 'MainRange.scala',
+                    '{"minSpark":"330","ossOnly":true}')
+        with self.assertRaisesRegex(ValueError, 'only allowed under src/test/'):
+            scan_module_sources(str(self.module), self.graph)
+
 
 if __name__ == '__main__':
     unittest.main()

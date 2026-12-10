@@ -38,9 +38,10 @@ working when an older target such as 330 is dropped. `ossOnly` (default
 `false`) restricts matches to Apache Spark targets and excludes vendor builds
 such as `400db173`, `330cdh`, or EMR targets. Range selectors cannot be
 combined with `spark`, `carryForward`, or `includeDescendantShims`, and unknown
-fields are errors. Among matching variants an exact or lineage selector always
-wins; between range selectors a newer `minSpark` wins, and equal-distance
-matches are reported as ambiguous.
+fields are errors. Range selectors are allowed only under `src/test/`; a range
+selector in `src/main/` is an error. Among matching variants an exact or
+lineage selector always wins; between range selectors a newer `minSpark` wins,
+and equal-distance matches are reported as ambiguous.
 
 Under `src/test/` only, a `spark-ut` owner directory holds version-agnostic
 test sources that compile for every selected target; it is recognized in the
