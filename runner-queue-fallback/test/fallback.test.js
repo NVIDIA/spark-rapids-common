@@ -23,6 +23,7 @@ const {test} = require('node:test');
 
 const sourceSha = 'a'.repeat(40);
 const workflowSha = 'b'.repeat(40);
+const workflowBlobSha = 'd'.repeat(40);
 const gpuRunners = [
   {group: 'nv-gpu-amd64-rtxpro6000-1gpu', labels: 'linux-amd64-gpu-rtxpro6000-latest-1'},
   {group: 'nv-gpu-amd64-h100-1gpu', labels: 'linux-amd64-gpu-h100-latest-1'},
@@ -74,6 +75,7 @@ function fixture(t, runners = gpuRunners) {
     now: Date.parse('2026-01-01T00:00:00Z'),
     runs: [], requests: [], events: [], errors: [], logs: [], sleeps: [], unexpected: [],
     parent: {id: 7, status: 'in_progress', run_attempt: 1, conclusion: null}, source: sourceSha,
+    workflowSha, workflowBlobs: {}, dispatchHeadSha: null, compare: null,
     onDispatch() {},
     onCancel(run) { f.finish(run, 'cancelled'); },
     onSleep() {},
@@ -136,7 +138,17 @@ function fixture(t, runners = gpuRunners) {
     const override = f.beforeRequest(request);
     if (override) return override;
     const json = body => new Response(JSON.stringify(body), {status: 200});
-    if (options.method === 'GET' && route === '/commits/main') return json({sha: workflowSha});
+    if (options.method === 'GET' && route === '/commits/main') return json({sha: f.workflowSha});
+    if (options.method === 'GET' && route === '/contents/.github/workflows/runner-worker.yml') {
+      const ref = parsed.searchParams.get('ref');
+      return json({type: 'file', sha: f.workflowBlobs[ref] ?? workflowBlobSha});
+    }
+    const compareMatch = options.method === 'GET' && route.match(/^\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/);
+    if (compareMatch) {
+      assert.equal(parsed.searchParams.get('per_page'), '1', 'compare requests must bound commit payload size');
+      const [, base, head] = compareMatch;
+      return f.compare ? f.compare(base, head) : json({status: 'ahead', merge_base_commit: {sha: base}});
+    }
     if (options.method === 'GET' && route === `/commits/${encodeURIComponent(process.env['INPUT_SOURCE-REF'])}`) {
       return json({sha: f.source});
     }
@@ -149,7 +161,7 @@ function fixture(t, runners = gpuRunners) {
       const payload = JSON.parse(options.body);
       const run = {
         id: 100 + f.runs.length, status: 'queued', conclusion: null,
-        run_attempt: 1, event: 'workflow_dispatch', head_sha: workflowSha,
+        run_attempt: 1, event: 'workflow_dispatch', head_sha: f.dispatchHeadSha ?? f.workflowSha,
         display_title: payload.inputs['request-id'], payload,
         job: {
           id: 1000 + f.runs.length,
@@ -1326,21 +1338,277 @@ test('trusted source is checked again before dispatching a fallback candidate', 
 
 test('trusted policy still checks the workflow definition before fallback', {timeout: 5000}, async t => {
   const f = trustedCacheFixture(t);
-  let workflowChanged = false;
+  const newSha = 'c'.repeat(40);
+  f.workflowBlobs[newSha] = 'e'.repeat(40);
   f.onCancel = run => {
     f.finish(run, 'cancelled');
-    workflowChanged = true;
-  };
-  f.beforeRequest = request => {
-    if (workflowChanged && request.route === '/commits/main') {
-      return new Response(JSON.stringify({sha: 'c'.repeat(40)}), {status: 200});
-    }
+    f.workflowSha = newSha;
   };
   assert.equal(await f.run(), 1);
-  assert.match(f.errors.join('\n'), /Trusted workflow ref changed/);
+  assert.match(f.errors.join('\n'), /Trusted workflow definition \.github\/workflows\/runner-worker\.yml changed/);
   assert.equal(f.runs.length, 1);
   assert.equal(f.state(), null);
 });
+
+test('workflow ref fast-forward between startup and first dispatch succeeds when workflow file is unchanged', {timeout: 5000}, async t => {
+  const f = trustedCacheFixture(t);
+  const newSha = 'c'.repeat(40);
+  let mainReads = 0;
+  f.beforeRequest = request => {
+    if (request.route !== '/commits/main') return;
+    mainReads++;
+    if (mainReads === 2) f.workflowSha = newSha;
+  };
+  f.onDispatch = run => f.finish(run, 'success');
+  assert.equal(await f.run(), 0);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].head_sha, newSha);
+  assert.match(f.logs.join('\n'), /fast-forwarded to c{40} with unchanged \.github\/workflows\/runner-worker\.yml/);
+  assert.equal(f.state(), null);
+});
+
+for (const policy of ['current', 'pinned-after-start']) {
+  test(`workflow ref fast-forward before fallback succeeds when workflow file is unchanged (${policy})`, {timeout: 5000}, async t => {
+    const f = policy === 'pinned-after-start' ? trustedCacheFixture(t) : fixture(t);
+    const newSha = 'c'.repeat(40);
+    f.onCancel = run => {
+      f.finish(run, 'cancelled');
+      f.workflowSha = newSha;
+    };
+    f.onDispatch = run => {
+      if (f.runs.length === 2) f.finish(run, 'success');
+    };
+    assert.equal(await f.run(), 0);
+    assert.equal(f.runs.length, 2);
+    assert.equal(f.runs[0].head_sha, workflowSha);
+    assert.equal(f.runs[1].head_sha, newSha);
+    assert.equal(f.state(), null);
+  });
+}
+
+test('dispatch-window fast-forward with unchanged workflow file succeeds even if ref advances again later', {timeout: 5000}, async t => {
+  const f = trustedCacheFixture(t);
+  const childSha = 'c'.repeat(40);
+  const laterTipSha = 'e'.repeat(40);
+  // Even if a later commit on main edits the workflow file, the already-dispatched child at childSha used the unchanged blob.
+  f.workflowBlobs[laterTipSha] = 'f'.repeat(40);
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.workflowSha = laterTipSha;
+    f.finish(run, 'success');
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.runs.length, 1);
+  assert.match(f.logs.join('\n'), /accepted fast-forwarded workflow commit c{40} with unchanged \.github\/workflows\/runner-worker\.yml/);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window fast-forward waits when /commits lags behind the dispatched run', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.finish(run, 'success');
+  };
+  f.onSleep = () => {
+    if (f.now - started >= 25000) f.workflowSha = childSha;
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.now - started, 25000);
+  assert.deepEqual(f.sleeps, [15000, 5000, 5000]);
+  // Workflow blob verification is cached per observedSha across 5s lag polls (startup + once for childSha).
+  const contentsCalls = f.requests.filter(r => r.route === '/contents/.github/workflows/runner-worker.yml');
+  assert.equal(contentsCalls.length, 2);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window fast-forward tolerates intermediate /commits lag (A -> B -> C)', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const midSha = '1'.repeat(40);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.compare = (base, head) => {
+    if (base === workflowSha && (head === midSha || head === childSha)) {
+      return Response.json({status: 'ahead', merge_base_commit: {sha: workflowSha}});
+    }
+    if (base === childSha && head === midSha) {
+      return Response.json({status: 'behind', merge_base_commit: {sha: midSha}});
+    }
+    return Response.json({status: 'diverged', merge_base_commit: {sha: workflowSha}});
+  };
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.workflowSha = midSha;
+    f.finish(run, 'success');
+  };
+  f.onSleep = () => {
+    if (f.now - started >= 25000) f.workflowSha = childSha;
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.now - started, 25000);
+  assert.deepEqual(f.sleeps, [15000, 5000, 5000]);
+  // Intermediate lag tip is verified once and cached across subsequent 5s polls.
+  const compareCalls = f.requests.filter(r => r.route.startsWith('/compare/'));
+  assert.equal(compareCalls.length, 3); // A..C, C..B, A..B
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window lag catches up on the final 120s boundary poll and succeeds', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.finish(run, 'success');
+  };
+  f.onSleep = () => {
+    if (f.now - started >= 120000) f.workflowSha = childSha;
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.now - started, 120000);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window lag exhausting the 120s startup window fails closed and cancels child', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.onDispatch = run => { run.head_sha = childSha; };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - started, 120000);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  assert.match(f.errors.join('\n'), /did not expose dispatched commit c{40}/);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window recovery still rejects a later workflow edit before fallback to candidate 2', {timeout: 5000}, async t => {
+  const f = trustedCacheFixture(t);
+  const childSha = 'c'.repeat(40);
+  const editedTipSha = 'e'.repeat(40);
+  f.workflowBlobs[editedTipSha] = 'f'.repeat(40);
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.workflowSha = editedTipSha;
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.runs.length, 1);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  assert.match(f.errors.join('\n'), /Trusted workflow definition \.github\/workflows\/runner-worker\.yml changed/);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window recovery handles delayed jobs visibility without re-verifying compare', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.workflowSha = childSha;
+    f.finish(run, 'success');
+  };
+  f.beforeRequest = request => {
+    if (request.route === '/actions/runs/100/attempts/1/jobs' && f.now - started < 20000) {
+      return Response.json({total_count: 0, jobs: []});
+    }
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.now - started, 20000);
+  assert.deepEqual(f.sleeps, [15000, 5000]);
+  assert.equal(f.requests.filter(r => r.route.startsWith('/compare/')).length, 1);
+  assert.equal(f.state(), null);
+});
+
+for (const status of [404, 500]) {
+  test(`dispatch-window /compare HTTP ${status} fails closed and cancels child`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    const childSha = 'c'.repeat(40);
+    f.compare = () => new Response('', {status, headers: {'x-github-request-id': 'req-compare'}});
+    f.onDispatch = run => {
+      run.head_sha = childSha;
+      f.workflowSha = childSha;
+    };
+    assert.equal(await f.run(), 1);
+    assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+    assert.match(f.errors.join('\n'), new RegExp(`HTTP ${status}`));
+    assert.equal(f.state(), null);
+  });
+}
+
+test('dispatch-window advance that modifies the workflow definition fails immediately and cancels child', {timeout: 5000}, async t => {
+  const f = trustedCacheFixture(t);
+  const childSha = 'c'.repeat(40);
+  const started = f.now;
+  f.workflowBlobs[childSha] = 'e'.repeat(40);
+  f.onDispatch = run => {
+    run.head_sha = childSha;
+    f.workflowSha = childSha;
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - started, 15000);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  assert.match(f.errors.join('\n'), /Trusted workflow definition \.github\/workflows\/runner-worker\.yml changed/);
+  assert.equal(f.state(), null);
+});
+
+test('dispatch-window advance not reachable from workflow-ref fails immediately and cancels child', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const rogueSha = 'c'.repeat(40);
+  const tipSha = 'e'.repeat(40);
+  const started = f.now;
+  f.compare = (base, head) => {
+    if (base === workflowSha && head === rogueSha) {
+      return Response.json({status: 'ahead', merge_base_commit: {sha: workflowSha}});
+    }
+    return Response.json({status: 'diverged', merge_base_commit: {sha: workflowSha}});
+  };
+  f.onDispatch = run => {
+    run.head_sha = rogueSha;
+    f.workflowSha = tipSha;
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - started, 15000);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  assert.match(f.errors.join('\n'), /Trusted workflow ref did not fast-forward/);
+  assert.equal(f.state(), null);
+});
+
+for (const [label, response] of Object.entries({
+  behind: {status: 'behind', merge_base_commit: {sha: 'c'.repeat(40)}},
+  diverged: {status: 'diverged', merge_base_commit: {sha: '9'.repeat(40)}},
+  'wrong merge base': {status: 'ahead', merge_base_commit: {sha: '9'.repeat(40)}},
+})) {
+  test(`non-fast-forward workflow ref (${label}) fails closed before dispatch even with unchanged blob`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    let mainReads = 0;
+    f.compare = () => Response.json(response);
+    f.beforeRequest = request => {
+      if (request.route !== '/commits/main') return;
+      mainReads++;
+      if (mainReads === 2) f.workflowSha = 'c'.repeat(40);
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 0);
+    assert.match(f.errors.join('\n'), /Trusted workflow ref did not fast-forward/);
+    assert.equal(f.state(), null);
+  });
+}
+
+for (const [label, reply] of Object.entries({
+  symlink: () => Response.json({type: 'symlink', sha: workflowBlobSha}),
+  missing: () => new Response('', {status: 404}),
+})) {
+  test(`invalid workflow definition at startup (${label}) fails closed before dispatch`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.beforeRequest = request => {
+      if (request.route === '/contents/.github/workflows/runner-worker.yml') return reply();
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 0);
+    assert.equal(f.state(), null);
+  });
+}
 
 for (const reason of ['parent cancellation', 'parent attempt', 'identity change', 'execution timeout', 'workload failure', 'API failure']) {
   test(`trusted active worker still stops for ${reason}`, {timeout: 5000}, async t => {

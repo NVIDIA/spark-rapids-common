@@ -146,6 +146,54 @@ async function currentSource(api, ref, sha, deadline = Infinity) {
   if (commit.sha !== sha) throw new Error('Source ref changed; obtain approval for the new SHA');
 }
 
+function requireCommitSha(sha, label) {
+  if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha)) {
+    throw new Error(`Invalid ${label} SHA: ${String(sha)}`);
+  }
+  return sha;
+}
+
+async function workflowBlobSha(api, workflow, commitSha, deadline = Infinity) {
+  requireCommitSha(commitSha, 'workflow commit');
+  const file = await api(
+    `/contents/.github/workflows/${encodeURIComponent(workflow)}?ref=${encodeURIComponent(commitSha)}`,
+    'GET', undefined, deadline);
+  if (file?.type !== 'file' || typeof file.sha !== 'string' || !/^[a-f0-9]{40}$/.test(file.sha)) {
+    throw new Error(`Workflow definition .github/workflows/${workflow} is missing or invalid at ${commitSha}`);
+  }
+  return file.sha;
+}
+
+async function compareCommits(api, baseSha, headSha, deadline = Infinity) {
+  requireCommitSha(baseSha, 'base workflow commit');
+  requireCommitSha(headSha, 'head workflow commit');
+  return api(`/compare/${baseSha}...${headSha}?per_page=1`, 'GET', undefined, deadline);
+}
+
+async function verifyFastForward(api, baseSha, headSha, deadline = Infinity) {
+  requireCommitSha(baseSha, 'base workflow commit');
+  requireCommitSha(headSha, 'head workflow commit');
+  if (baseSha === headSha) return;
+  const comparison = await compareCommits(api, baseSha, headSha, deadline);
+  if (comparison?.status !== 'ahead' || comparison?.merge_base_commit?.sha !== baseSha) {
+    throw new Error(`Trusted workflow ref did not fast-forward from ${baseSha} to ${headSha}` +
+      ` (status=${String(comparison?.status ?? 'unknown')}, ` +
+      `merge_base=${String(comparison?.merge_base_commit?.sha ?? 'unknown')}); restart the coordinator`);
+  }
+}
+
+async function verifyWorkflowAdvance(api, workflow, previousSha, candidateSha, expectedBlobSha, deadline = Infinity) {
+  requireCommitSha(candidateSha, 'workflow ref commit');
+  if (candidateSha === previousSha) return previousSha;
+  await verifyFastForward(api, previousSha, candidateSha, deadline);
+  const blobSha = await workflowBlobSha(api, workflow, candidateSha, deadline);
+  if (blobSha !== expectedBlobSha) {
+    throw new Error(`Trusted workflow definition .github/workflows/${workflow} changed ` +
+      `between ${previousSha} (${expectedBlobSha}) and ${candidateSha} (${blobSha}); restart the coordinator`);
+  }
+  return candidateSha;
+}
+
 async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadline = Infinity) {
   if (!/^\d+$/.test(String(id)) || !/^\d+$/.test(String(attempt))) {
     throw new Error('Invalid parent run identity');
@@ -230,6 +278,15 @@ async function snapshot(api, active, metadataDeadline = 0, requestDeadline = Inf
     .filter(([key, value]) => run[key] !== value)
     .map(([field, value]) => ({field, expected: value, actual: run[field] ?? null}));
   if (mismatches.length) {
+    const headOnly = mismatches.length === 1 && mismatches[0].field === 'head_sha' &&
+      typeof run.head_sha === 'string' && /^[a-f0-9]{40}$/.test(run.head_sha);
+    // Allow the caller to verify a dispatch-window fast-forward even on the final startup boundary poll.
+    if (headOnly && metadataDeadline > 0) {
+      return {
+        metadataPending: `identity mismatch: ${JSON.stringify(mismatches)}`,
+        observedHeadSha: run.head_sha,
+      };
+    }
     return pending(`identity mismatch: ${JSON.stringify(mismatches)}`);
   }
   let data;
@@ -390,4 +447,5 @@ async function cleanup(api, active) {
 }
 
 module.exports = {input, output, save, fail, client, currentSource, parentActive,
+  requireCommitSha, workflowBlobSha, compareCommits, verifyFastForward, verifyWorkflowAdvance,
   acquired, snapshot, confirmCompletion, cancel, cleanup, sleep};

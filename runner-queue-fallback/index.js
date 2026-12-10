@@ -17,6 +17,7 @@
 const fs = require('node:fs');
 const {randomUUID} = require('node:crypto');
 const {input, output, save, fail, client, currentSource, parentActive,
+  requireCommitSha, workflowBlobSha, compareCommits, verifyFastForward, verifyWorkflowAdvance,
   acquired, snapshot, confirmCompletion, cancel, cleanup, sleep} = require('./lib');
 
 // Linux defaults from enterprise-runner-configuration's runner catalog and Spark grants.
@@ -149,7 +150,9 @@ async function main() {
   const api = client({conditionalPolling: true});
   const parentId = process.env.GITHUB_RUN_ID;
   const parentAttempt = process.env.GITHUB_RUN_ATTEMPT;
-  const workflowSha = (await api(`/commits/${encodeURIComponent(workflowRef)}`)).sha;
+  let workflowSha = requireCommitSha(
+    (await api(`/commits/${encodeURIComponent(workflowRef)}`)).sha, 'workflow ref commit');
+  const expectedWorkflowBlobSha = await workflowBlobSha(api, workflow, workflowSha);
   let parentConfirmed = false;
   const ensureCurrent = async (sourceMayAdvance = false, deadline = Infinity) => {
     await parentActive(api, parentId, parentAttempt, parentConfirmed ? 0 : Date.now() + 120000, deadline);
@@ -176,8 +179,13 @@ async function main() {
       const queueLimit = candidate['queue-timeout-minutes'] === undefined ?
         defaultQueueLimit : candidate['queue-timeout-minutes'] * 60000;
       await ensureCurrent();
-      if ((await api(`/commits/${encodeURIComponent(workflowRef)}`)).sha !== workflowSha) {
-        throw new Error('Trusted workflow ref changed; restart the coordinator');
+      const currentWorkflowSha = requireCommitSha(
+        (await api(`/commits/${encodeURIComponent(workflowRef)}`)).sha, 'workflow ref commit');
+      if (currentWorkflowSha !== workflowSha) {
+        workflowSha = await verifyWorkflowAdvance(
+          api, workflow, workflowSha, currentWorkflowSha, expectedWorkflowBlobSha);
+        console.log(`Trusted workflow ref ${workflowRef} fast-forwarded to ${workflowSha}` +
+          ` with unchanged .github/workflows/${workflow}`);
       }
       active = {
         workflow, workflowSha, runner: {group: candidate.group, labels: candidate.labels},
@@ -214,6 +222,8 @@ async function main() {
       console.log(`Child ${active.id}: first metadata poll in 15s (within the 120s startup window)`);
       await sleep(15000);
       let identityConfirmed = false;
+      const verifiedObserved = new Set();
+      const verifiedLagTips = new Set();
       let queuedAt;
       let startedAt;
       let pendingState;
@@ -240,8 +250,50 @@ async function main() {
         // Dispatch can return before the child's run metadata has finished initializing.
         let state;
         try {
-          state = pendingState ?? await snapshot(api, active, identityConfirmed ? 0 : jobDeadline);
+          state = pendingState ?? await snapshot(
+            api, active, identityConfirmed ? 0 : jobDeadline, identityConfirmed ? Infinity : jobDeadline);
           pendingState = undefined;
+          if (!identityConfirmed && state.observedHeadSha) {
+            const observedSha = state.observedHeadSha;
+            if (!verifiedObserved.has(observedSha)) {
+              await verifyWorkflowAdvance(
+                api, workflow, active.workflowSha, observedSha, expectedWorkflowBlobSha, jobDeadline);
+              verifiedObserved.add(observedSha);
+            }
+            const tipSha = requireCommitSha(
+              (await api(`/commits/${encodeURIComponent(workflowRef)}`, 'GET', undefined, jobDeadline)).sha,
+              'workflow ref commit');
+            let tipLags = tipSha === active.workflowSha || verifiedLagTips.has(`${observedSha}:${tipSha}`);
+            if (!tipLags && tipSha !== observedSha) {
+              const comparison = await compareCommits(api, observedSha, tipSha, jobDeadline);
+              const tipAhead = comparison?.status === 'ahead' && comparison?.merge_base_commit?.sha === observedSha;
+              if (!tipAhead) {
+                // Accept intermediate lag strictly along active.workflowSha -> tipSha -> observedSha.
+                if (comparison?.status === 'behind' && comparison?.merge_base_commit?.sha === tipSha) {
+                  await verifyFastForward(api, active.workflowSha, tipSha, jobDeadline);
+                  verifiedLagTips.add(`${observedSha}:${tipSha}`);
+                  tipLags = true;
+                } else {
+                  throw new Error(`Trusted workflow ref did not fast-forward from ${observedSha} to ${tipSha}` +
+                    ` (status=${String(comparison?.status ?? 'unknown')}, ` +
+                    `merge_base=${String(comparison?.merge_base_commit?.sha ?? 'unknown')}); restart the coordinator`);
+                }
+              }
+            }
+            if (tipLags) {
+              // Wait for workflow-ref visibility if /commits lags behind the dispatch commit.
+              if (Date.now() >= jobDeadline) {
+                throw new Error(`Trusted workflow ref ${workflowRef} did not expose dispatched commit ` +
+                  `${observedSha} (still at ${tipSha})`);
+              }
+            } else {
+              workflowSha = active.workflowSha = observedSha;
+              save(active);
+              console.log(`Child ${active.id}: accepted fast-forwarded workflow commit ${observedSha}` +
+                ` with unchanged .github/workflows/${workflow}`);
+              state = await snapshot(api, active, jobDeadline, jobDeadline);
+            }
+          }
         } catch (error) {
           if (!identityConfirmed && Date.now() >= jobDeadline) {
             throw new Error(`Worker metadata did not become valid within the 120s startup window` +
@@ -255,8 +307,9 @@ async function main() {
         }
         const progress = `Poll #${pollRound}: child ${active.id}; elapsed ${Math.round((Date.now() - dispatchedAt) / 1000)}s`;
         if (metadataPending) {
-          console.log(`${progress}; metadata pending (120s startup window): ${metadataPending}; next poll in 5s`);
-          await sleep(5000);
+          const wait = Math.min(5000, Math.max(0, jobDeadline - Date.now()));
+          console.log(`${progress}; metadata pending (120s startup window): ${metadataPending}; next poll in ${wait / 1000}s`);
+          await sleep(wait);
           continue;
         }
         identityConfirmed = true;
