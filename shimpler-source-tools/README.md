@@ -24,6 +24,30 @@ and the old `includeDescendantShims` field are not supported. Only `spark` and
 path contains a versioned `sparkNNN` component must use `carryForward:"none"`
 so a later shim cannot select both versions' providers.
 
+A range selector covers every build target from `minSpark` through `maxSpark`
+(inclusive; either bound may be omitted) instead of naming graph targets:
+
+```json
+{"minSpark":"330","maxSpark":"359","ossOnly":true}
+{"minSpark":"400"}
+```
+
+Bounds are validated as three-digit Spark versions but are not required to
+exist in the consumer's `shim.source.inherits` graph, so a range selector keeps
+working when an older target such as 330 is dropped. `ossOnly` (default
+`false`) restricts matches to Apache Spark targets and excludes vendor builds
+such as `400db173`, `330cdh`, or EMR targets. Range selectors cannot be
+combined with `spark`, `carryForward`, or `includeDescendantShims`, and unknown
+fields are errors. Among matching variants an exact or lineage selector always
+wins; between range selectors a newer `minSpark` wins, and equal-distance
+matches are reported as ambiguous.
+
+Under `src/test/` only, a `spark-ut` owner directory holds version-agnostic
+test sources that compile for every selected target; it is recognized in the
+test scope alone, never under `src/main/`. Files there normally carry a range
+selector such as `{"minSpark":"330","ossOnly":true}` and resolve through the
+same precedence rules as versioned test directories.
+
 A patch release normally adds a graph edge to the preceding patch and an exact
 version-identity source; `sameMinor` sources then arrive without annotation
 edits. A new minor line can also inherit its predecessor as a starting point:
