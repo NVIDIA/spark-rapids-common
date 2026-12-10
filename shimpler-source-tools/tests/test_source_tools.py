@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shimpler_source_graph import load_source_graph, source_lineage, validate_source_graph
 from shimpler_source_generator import generate_sources
-from shimpler_source_resolver import (candidate_inherited_sources, resolve_sources,
+from shimpler_source_resolver import (candidate_inherited_sources, discover_shim_modules, resolve_sources,
                                       scan_module_sources, validate_legacy_shadow)
 from shimpler_source_selectors import parse_selector_line, selector_membership
 
@@ -326,6 +326,89 @@ class SourceToolsTest(unittest.TestCase):
                          str(override))
         self.assertEqual(resolve_sources(graph, variants, '406')[logical].physical_path,
                          str(base))
+
+    def test_versioned_source_root_buildver_width(self):
+        cases = [('359', True), ('3510', True), ('350db143', True), ('3510db143', True),
+                 ('35', False), ('35100', False), ('35100db143', False)]
+        for target, recognized in cases:
+            with self.subTest(target=target):
+                module = self.root / target
+                source = module / 'src/main' / ('spark' + target) / 'scala/pkg/Value.scala'
+                source.parent.mkdir(parents=True)
+                source.write_text('/*** spark-rapids-shim-json-lines\n'
+                                  '{"spark":["' + target + '"],"carryForward":"none"}\n'
+                                  'spark-rapids-shim-json-lines ***/\npackage pkg\nclass Value\n')
+                expected = {str(source)} if recognized else set()
+                variants, skipped = scan_module_sources(str(module), {target: None})
+                self.assertFalse(skipped)
+                self.assertEqual({variant.physical_path for variant in variants}, expected)
+                self.assertEqual(discover_shim_modules(str(module)),
+                                 [str(module)] if recognized else [])
+                generated = self.root / ('generated_' + target)
+                selected = generate_sources(str(module), str(generated), {target: None}, target)
+                self.assertEqual({item.physical_path for item in selected.values()}, expected)
+                self.assertEqual((generated / 'main/scala/pkg/Value.scala').exists(), recognized)
+
+    def test_multi_digit_patch_selector_lines_use_string_order(self):
+        graph = {'359': None, '3510': '359'}
+        selectors = ['{"spark":["3510"],"carryForward":"none"}',
+                     '{"spark":["359"],"carryForward":"all"}']
+        source = self.source('3510', 'Value.scala', '\n'.join(selectors))
+        variants, skipped = scan_module_sources(str(self.module), graph)
+        self.assertFalse(skipped)
+        self.assertEqual([selector.targets for selector in variants[0].selectors],
+                         [('3510',), ('359',)])
+        for target in graph:
+            selected = resolve_sources(graph, variants, target)
+            self.assertEqual(selected['src/main/scala/pkg/Value.scala'].physical_path,
+                             str(source))
+
+        self.source('3510', 'Value.scala', '\n'.join(reversed(selectors)))
+        with self.assertRaisesRegex(ValueError, 'shim selectors must be unique and sorted'):
+            scan_module_sources(str(self.module), graph)
+
+    def test_same_minor_rejects_build_targets_outside_three_or_four_digits(self):
+        for target in ('35', '35100', '35db143', '35100db143'):
+            with self.subTest(target=target):
+                graph = {target: None}
+                selector = parse_selector_line(
+                    '{"spark":["' + target + '"],"carryForward":"sameMinor"}', graph)
+                with self.assertRaisesRegex(ValueError, 'three or four digits: ' + target):
+                    selector_membership(graph, selector)
+
+    def test_multi_digit_patch_scanning_inheritance_and_generation(self):
+        graph = {'359': None, '3510': '359', '3510db': '3510', '400': '3510'}
+        base = self.source('359', 'Shared.scala',
+                           '{"spark":["359"],"carryForward":"sameMinor"}')
+        provider = self.source('3510', 'spark3510/Provider.scala',
+                               '{"spark":["3510"],"carryForward":"none"}')
+        variants, skipped = scan_module_sources(str(self.module), graph)
+        self.assertFalse(skipped)
+        self.assertEqual(discover_shim_modules(str(self.root)), [str(self.module)])
+        generated = self.root / 'generated'
+        selected = generate_sources(str(self.module), str(generated), graph, '3510')
+        self.assertEqual({item.physical_path for item in selected.values()},
+                         {str(base), str(provider)})
+        self.assertEqual((generated / 'main/scala/pkg/spark3510/Provider.scala').resolve(),
+                         provider)
+        self.assertEqual({item.physical_path for item in
+                          resolve_sources(graph, variants, '3510db').values()}, {str(base)})
+        self.assertFalse(resolve_sources(graph, variants, '400'))
+
+    def test_multi_digit_patch_package_paths_stay_exact(self):
+        graph = {'3510': None, '3511': '3510'}
+        for carry_forward in ('sameMinor', 'all'):
+            with self.subTest(carry_forward=carry_forward):
+                self.source('3510', 'spark3510/Provider.scala',
+                            '{"spark":["3510"],"carryForward":"' + carry_forward + '"}')
+                with self.assertRaisesRegex(ValueError, 'versioned source paths require'):
+                    scan_module_sources(str(self.module), graph)
+
+    def test_multi_digit_patch_introduction_stops_at_next_minor(self):
+        graph = {'3510': None, '3511': '3510', '400': '3510'}
+        selector = parse_selector_line('{"spark":["3510"],"carryForward":"sameMinor"}',
+                                       graph)
+        self.assertEqual(selector_membership(graph, selector), {'3510', '3511'})
 
     def test_same_minor_accepts_vendor_suffixed_build_targets(self):
         graph = {'404': None, '405': '404', '405db': '405',
