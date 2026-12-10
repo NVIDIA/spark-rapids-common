@@ -36,9 +36,16 @@ const defaultRunners = {
     {group: 'nv-gpu-amd64-l40g-1gpu', labels: 'linux-amd64-gpu-l40g-latest-1'},
     {group: 'nv-gpu-general', labels: 'linux-amd64-gpu-l4-latest-1'},
   ],
-  'gpu-arm64': ['gb300', 'gh200', 'a100', 'l4'].map(gpu => ({
-    group: `nv-gpu-arm64-${gpu}-1gpu`, labels: `linux-arm64-gpu-${gpu}-latest-1`,
-  })),
+  // Prefer high-capacity, low-wait ARM64 GPU pools.
+  'gpu-arm64': [
+    {group: 'nv-gpu-arm64-l4-1gpu', labels: 'linux-arm64-gpu-l4-latest-1'},
+    {group: 'nv-gpu-arm64-a100-1gpu', labels: 'linux-arm64-gpu-a100-latest-1'},
+    // TODO(NVIDIA/cudf#23498, NVIDIA/cudf#23517): Re-enable Grace-Hopper and Grace-Blackwell
+    // pools once upstream cuDF test failures on GH200/GB300 are resolved and queue capacity
+    // improves. Callers needing them earlier can pass an explicit runners override.
+    // {group: 'nv-gpu-arm64-gh200-1gpu', labels: 'linux-arm64-gpu-gh200-latest-1'},
+    // {group: 'nv-gpu-arm64-gb300-1gpu', labels: 'linux-arm64-gpu-gb300-latest-1'},
+  ],
   'gpu-amd64-2gpu': ['rtxpro6000', 'h100', 'h200'].map(gpu => ({
     group: `nv-gpu-amd64-${gpu}-2gpu`, labels: `linux-amd64-gpu-${gpu}-latest-2`,
   })),
@@ -52,6 +59,7 @@ const finalQueueLabels = {
   'cpu-amd64': 'linux-amd64-cpu32',
   'cpu-arm64': 'linux-arm64-cpu32',
   'gpu-amd64': 'linux-amd64-gpu-rtxpro6000-latest-1',
+  'gpu-arm64': 'linux-arm64-gpu-l4-latest-1',
   'gpu-amd64-2gpu': 'linux-amd64-gpu-rtxpro6000-latest-2',
 };
 

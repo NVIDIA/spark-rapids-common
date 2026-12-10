@@ -727,7 +727,7 @@ const expectedDefaults = {
     {group: 'nv-gpu-amd64-l40g-1gpu', labels: 'linux-amd64-gpu-l40g-latest-1'},
     {group: 'nv-gpu-general', labels: 'linux-amd64-gpu-l4-latest-1'},
   ],
-  'gpu-arm64': ['gb300', 'gh200', 'a100', 'l4'].map(gpu => ({
+  'gpu-arm64': ['l4', 'a100'].map(gpu => ({
     group: `nv-gpu-arm64-${gpu}-1gpu`, labels: `linux-arm64-gpu-${gpu}-latest-1`,
   })),
   'gpu-amd64-2gpu': ['rtxpro6000', 'h100', 'h200'].map(gpu => ({
@@ -744,6 +744,7 @@ for (const [profile, label] of Object.entries({
   'cpu-amd64': 'linux-amd64-cpu32',
   'cpu-arm64': 'linux-arm64-cpu32',
   'gpu-amd64': 'linux-amd64-gpu-rtxpro6000-latest-1',
+  'gpu-arm64': 'linux-arm64-gpu-l4-latest-1',
   'gpu-amd64-2gpu': 'linux-amd64-gpu-rtxpro6000-latest-2',
 })) {
   expectedExtendedDefaults[profile].push(expectedDefaults[profile].find(runner => runner.labels === label));
@@ -1850,7 +1851,7 @@ test('terminal re-wait stops if queue cancellation races allocation', {timeout: 
 });
 
 for (const [type, regular, count] of [['cpu-amd64', 10, 3], ['cpu-arm64', 10, 3],
-  ['gpu-amd64', 15, 6], ['gpu-amd64-2gpu', 15, 3]]) {
+  ['gpu-amd64', 15, 6], ['gpu-arm64', 15, 2], ['gpu-amd64-2gpu', 15, 3]]) {
   test(type + ' defaults include the full final sixty-minute re-wait', {timeout: 5000}, async t => {
     const f = fixture(t);
     process.env['INPUT_RUNNER-TYPE'] = type;
@@ -1865,6 +1866,30 @@ for (const [type, regular, count] of [['cpu-amd64', 10, 3], ['cpu-arm64', 10, 3]
     assert.ok(f.runs.every(run => run.conclusion === 'cancelled'));
   });
 }
+
+test('gpu-arm64-2gpu extended defaults keep single pool without repeated re-wait', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  process.env['INPUT_RUNNER-TYPE'] = 'gpu-arm64-2gpu';
+  process.env['INPUT_QUEUE-POLICY'] = 'extended';
+  delete process.env.INPUT_RUNNERS;
+  delete process.env['INPUT_QUEUE-TIMEOUT-MINUTES'];
+  const started = f.now;
+  assert.equal(await f.run(), 1);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.now - started, 15 * 60000 + 15000);
+  assert.deepEqual(f.runs.map(run => JSON.parse(run.payload.inputs.runner)), expectedDefaults['gpu-arm64-2gpu']);
+});
+
+test('gpu-arm64 explicit override still permits gh200 and gb300 pools', {timeout: 5000}, async t => {
+  const explicit = [
+    {group: 'nv-gpu-arm64-gh200-1gpu', labels: 'linux-arm64-gpu-gh200-latest-1'},
+    {group: 'nv-gpu-arm64-gb300-1gpu', labels: 'linux-arm64-gpu-gb300-latest-1'},
+  ];
+  const f = fixture(t, explicit);
+  process.env['INPUT_RUNNER-TYPE'] = 'gpu-arm64';
+  assert.equal(await f.run(), 1);
+  assert.deepEqual(f.runs.map(run => JSON.parse(run.payload.inputs.runner)), explicit);
+});
 
 test('existing examples-style caller retains six fifteen-minute GPU queues', {timeout: 5000}, async t => {
   const f = fixture(t);

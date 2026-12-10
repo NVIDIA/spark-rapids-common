@@ -169,7 +169,7 @@ consumers need no changes. Explicit `queue-timeout-minutes` values still apply.
 | `cpu` / `cpu-amd64` | None | 16 -> 8 -> 32 cores, amd64 | CPU32, 60 minutes |
 | `cpu-arm64` | None | 16 -> 8 -> 32 cores, arm64 | CPU32, 60 minutes |
 | `gpu` / `gpu-amd64` | 1 | RTX PRO 6000 -> H100 -> H200 -> A100 -> L40G -> L4 | RTX PRO 6000, 60 minutes |
-| `gpu-arm64` | 1 | GB300 -> GH200 -> A100 -> L4 | None |
+| `gpu-arm64` | 1 | L4 -> A100 | L4, 60 minutes |
 | `gpu-amd64-2gpu` | 2 | RTX PRO 6000 -> H100 -> H200 | RTX PRO 6000, 60 minutes |
 | `gpu-arm64-2gpu` | 2 | L4 only; no alternative pool currently granted | None |
 
@@ -180,17 +180,21 @@ or switches architecture. Counts above two have no default profile yet.
 The group/label pairs live in [index.js](index.js), based on the NVKS runner catalog
 and Spark project grants in `nv-gha-runners/enterprise-runner-configuration`
 (`docs/runner-groups.md` and `projects/spark.yaml`). GPU defaults use `latest` labels;
-CPU defaults use `nv-cpu-general` and exclude 4-core instances. These are maintained
-lists, not live discovery or a guarantee of queue availability.
+CPU defaults use `nv-cpu-general` and exclude 4-core instances. `gpu-arm64` defaults
+prefer `L4 -> A100` (12 vCPU / 64 GiB each) based on cross-project scheduling latency
+and concurrency, and omit `GH200` and `GB300` while upstream cuDF test failures on
+those runners remain open (`NVIDIA/cudf#23498`, `NVIDIA/cudf#23517`); callers that
+explicitly need `GH200` or `GB300` can still pass a `runners` override. These are
+maintained lists, not live discovery or a guarantee of queue availability.
 
 Opt in to `queue-policy: extended` only after increasing the parent timeout.
 Its normal queue defaults are **10 minutes for CPU** and **15 minutes for GPU**.
-Its CPU profiles and the amd64 GPU profiles finish with a fresh 60-minute request
-to the repeated pool. ARM GPU profiles have no RTX PRO 6000 pool and keep their
-existing order without a repeated pool. Every earlier worker must be confirmed
-cancelled without execution before another request, including the final re-wait.
-The CPU32 final preference is based on a November 2026 cross-project scheduling
-sample, not a capacity guarantee; the smaller ARM sample is less conclusive.
+Its CPU profiles, the amd64 GPU profiles, and `gpu-arm64` finish with a fresh
+60-minute request to the repeated pool (`CPU32`, `RTX PRO 6000`, or arm64 `L4`).
+`gpu-arm64-2gpu` has only a single granted pool and keeps no repeated pool. Every
+earlier worker must be confirmed cancelled without execution before another request,
+including the final re-wait. The CPU32 and arm64 L4 final preferences are based on
+cross-project scheduling samples, not a capacity guarantee.
 
 The consuming repository must have access to **every** selected pool, and its
 workload must support their GPU architectures, driver, VRAM and minimum CPU/RAM/disk.
@@ -310,9 +314,11 @@ and policies are unaffected.
 - Set the parent timeout above all queue budgets, one execution budget and cleanup
   time. The CPU example allows 135 minutes for up to 90 minutes of queueing, 15 minutes of
   execution and overhead. The extended amd64 single-GPU policy allows up to 150 minutes of
-  queueing: six 15-minute queues plus a final 60-minute queue. A 15-minute worker
+  queueing: six 15-minute queues plus a final 60-minute queue; a 15-minute worker
   should allow at least 195 minutes for its coordinator, including startup and
-  cancellation overhead. Update existing coordinators before adopting longer queues;
+  cancellation overhead. The extended arm64 single-GPU policy allows up to 90 minutes of
+  queueing (two 15-minute queues plus a final 60-minute L4 queue), so a 15-minute worker
+  needs at least 135 minutes. Update existing coordinators before adopting longer queues;
   the action cannot extend the parent job's timeout.
   Defaults allow 180 minutes of execution; a longer real
   workload needs correspondingly larger parent and child timeouts.
