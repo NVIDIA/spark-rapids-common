@@ -283,11 +283,15 @@ and policies are unaffected.
   GitHub has no atomic cancel-only-if-queued operation: that race can interrupt a
   just-started job, but cannot silently cause a fallback retry.
 - By default, source changes, parent attempt changes and API/contract errors stop the sequence
-  and clean up the active child. The workflow-definition SHA is checked for each
-  dispatch. Keep `workflow-ref` stable during a sequence; a protected tag can avoid
-  failures caused by unrelated changes to `main`. `pinned-after-start` only exempts
-  an allocated worker from later source-ref checks; it does not change approval,
-  the startup guard, workflow-definition checks or cleanup.
+  and clean up the active child. At startup, the coordinator pins the blob SHA of
+  `.github/workflows/<workflow>` on `workflow-ref` (matching the documented worker contract
+  that checks out `inputs.source-sha` rather than sibling files from `workflow-ref`). Unrelated
+  forward fast-forward commits on `workflow-ref` (such as bot merges to `main`) are accepted
+  before dispatch or across the dispatch window only after verifying both forward-only commit
+  lineage and an unchanged workflow-file blob SHA; any edit to `.github/workflows/<workflow>`,
+  force-push/rewind, or post-confirmation `head_sha` drift fails closed and cleans up the active
+  child. `pinned-after-start` only exempts an allocated worker from later source-ref checks; it
+  does not change approval, the startup guard, workflow-definition checks or cleanup.
 - Before its first dispatch, the coordinator allows up to two minutes for a parent
   initially reported as `queued`, `requested`, `pending`, `waiting`, or HTTP 404 to
   become `in_progress`, polling every five seconds. The worker guard uses the same initial check
