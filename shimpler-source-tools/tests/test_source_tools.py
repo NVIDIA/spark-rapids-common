@@ -23,9 +23,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from shimpler_source_graph import load_source_graph, source_lineage, validate_source_graph
 from shimpler_source_generator import generate_sources
-from shimpler_source_resolver import (candidate_inherited_sources, resolve_sources,
+from shimpler_source_resolver import (candidate_inherited_sources,
+                                      discover_shim_modules, resolve_sources,
                                       scan_module_sources, validate_legacy_shadow)
-from shimpler_source_selectors import parse_selector_line, selector_membership
+from shimpler_source_selectors import (is_oss_target, parse_selector_line,
+                                       range_matches, selector_membership,
+                                       spark_numeric_version)
 
 
 class SourceToolsTest(unittest.TestCase):
@@ -45,6 +48,14 @@ class SourceToolsTest(unittest.TestCase):
 
     def source(self, owner, name, selector, language='scala'):
         path = self.module / 'src' / 'main' / ('spark' + owner) / language / 'pkg' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('/*** spark-rapids-shim-json-lines\n' + selector +
+                        '\nspark-rapids-shim-json-lines ***/\npackage pkg\nclass Example\n')
+        return path
+
+    def scoped_source(self, scope, owner, name, selector, language='scala'):
+        path = (self.module / 'src' / scope / owner / language /
+                'pkg' / name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('/*** spark-rapids-shim-json-lines\n' + selector +
                         '\nspark-rapids-shim-json-lines ***/\npackage pkg\nclass Example\n')
@@ -452,6 +463,180 @@ class SourceToolsTest(unittest.TestCase):
             generate_sources(str(self.module), str(generated), self.graph, '400',
                              output_root=str(output))
         self.assertEqual(stale.read_text(), 'stale')
+
+    def test_range_selector_parsing_and_validation(self):
+        graph = {'330': None, '340': '330', '350': '340',
+                 '400': None, '420': '400'}
+        selector = parse_selector_line(
+            '{"minSpark":"330","maxSpark":"359","ossOnly":true}', graph)
+        self.assertEqual(selector.kind, 'range')
+        self.assertEqual(selector.targets, ('330', '359', True))
+        self.assertEqual(parse_selector_line('{"minSpark":"330"}', graph).targets,
+                         ('330', None, False))
+        self.assertEqual(parse_selector_line('{"maxSpark":"359"}', graph).targets,
+                         (None, '359', False))
+        self.assertEqual(parse_selector_line(
+            '{"minSpark":"330","ossOnly":true}', graph).targets,
+            ('330', None, True))
+        self.assertEqual(parse_selector_line(
+            '{"minSpark":"330","maxSpark":"330"}', graph).targets,
+            ('330', '330', False))
+        # Bounds are validated syntactically, not against the graph, so a
+        # selector survives its minimum target being dropped from the graph.
+        dropped = {'340': None, '350': '340', '420': '350'}
+        self.assertEqual(parse_selector_line(
+            '{"minSpark":"330","ossOnly":true}', dropped).targets,
+            ('330', None, True))
+        for invalid, message in (
+                ('{"minSpark":"330","spark":["340"],"carryForward":"none"}',
+                 'cannot combine'),
+                ('{"minSpark":"330","carryForward":"all"}', 'cannot combine'),
+                ('{"minSpark":"330","includeDescendantShims":true}',
+                 'cannot combine'),
+                ('{"maxSpark":"359","spark":["340"],"carryForward":"none"}',
+                 'cannot combine'),
+                ('{"minSpark":"330","bogus":1}', 'Unknown shim selector fields: bogus'),
+                ('{"minSpark":"33"}', 'three-digit'),
+                ('{"minSpark":330}', 'three-digit'),
+                ('{"maxSpark":"3400"}', 'three-digit'),
+                ('{"minSpark":"abc"}', 'three-digit'),
+                ('{"minSpark":"350","maxSpark":"340"}', 'exceeds maxSpark'),
+                ('{"minSpark":"330","ossOnly":"yes"}', 'must be a boolean'),
+                ('{"minSpark":"330","ossOnly":1}', 'must be a boolean'),
+                ('{"ossOnly":true}', 'must contain a spark field'),
+                ('[]', 'must contain a spark field')):
+            with self.subTest(selector=invalid), self.assertRaisesRegex(ValueError, message):
+                parse_selector_line(invalid, graph)
+
+    def test_range_selector_oss_only_excludes_vendor_targets(self):
+        graph = {'330': None, '340': '330', '350': '340',
+                 '400': None, '420': '400', '400db173': '420',
+                 '410db183': '400db173'}
+        self.assertTrue(is_oss_target('330'))
+        self.assertTrue(is_oss_target('420'))
+        self.assertTrue(is_oss_target('500'))
+        self.assertTrue(is_oss_target('421next'))
+        self.assertFalse(is_oss_target('400db173'))
+        self.assertFalse(is_oss_target('410db183'))
+        self.assertFalse(is_oss_target('330cdh'))
+        self.assertEqual(spark_numeric_version('421next'), (4, 2, 1))
+        selector = parse_selector_line(
+            '{"minSpark":"330","maxSpark":"359","ossOnly":true}', graph)
+        self.assertEqual(selector_membership(graph, selector),
+                         {'330', '340', '350'})
+        self.assertFalse(range_matches(selector, '400db173'))
+        self.assertTrue(range_matches(selector, '350'))
+        self.assertFalse(range_matches(selector, '400'))
+        vendor_allowed = parse_selector_line('{"minSpark":"330"}', graph)
+        members = selector_membership(graph, vendor_allowed)
+        self.assertIn('400db173', members)
+        self.assertIn('410db183', members)
+        self.assertIn('420', members)
+
+    def test_spark_ut_scans_and_resolves_in_test_scope_only(self):
+        graph = {'330': None, '340': '330', '350': '340',
+                 '400': None, '420': '400', '400db173': '420'}
+        shared = self.scoped_source('test', 'spark-ut', 'Shared.scala',
+                                    '{"minSpark":"330","ossOnly":true}')
+        variants, unannotated = scan_module_sources(str(self.module), graph)
+        self.assertFalse(unannotated)
+        logical = 'src/test/scala/pkg/Shared.scala'
+        for target in ('330', '340', '350', '400', '420'):
+            selection = resolve_sources(graph, variants, target)[logical]
+            self.assertEqual(selection.physical_path, str(shared))
+            self.assertEqual(selection.selector_kind, 'range')
+            self.assertEqual(selection.ancestry_path, (target,))
+        self.assertEqual(resolve_sources(graph, variants, '420')[logical].introduced_at,
+                         '330')
+        self.assertNotIn(logical, resolve_sources(graph, variants, '400db173'))
+        # A spark-ut directory under src/main is not a shim owner directory.
+        self.scoped_source('main', 'spark-ut', 'Ignored.scala',
+                           '{"minSpark":"330","ossOnly":true}')
+        variants, unannotated = scan_module_sources(str(self.module), graph)
+        self.assertEqual([variant.logical_path for variant in variants], [logical])
+        self.assertFalse(unannotated)
+
+    def test_spark_ut_module_discovery(self):
+        self.scoped_source('test', 'spark-ut', 'Shared.scala',
+                           '{"minSpark":"330","ossOnly":true}')
+        self.assertIn(str(self.module), discover_shim_modules(str(self.root)))
+        empty = self.root / 'empty-module'
+        (empty / 'src' / 'test' / 'spark-ut' / 'scala' / 'pkg').mkdir(parents=True)
+        (empty / 'src' / 'test' / 'spark-ut' / 'scala' / 'pkg' / 'Plain.scala'
+         ).write_text('package pkg\nclass Plain\n')
+        discovered = discover_shim_modules(str(self.root))
+        self.assertIn(str(empty), discovered)
+        main_only = self.root / 'main-only'
+        (main_only / 'src' / 'main' / 'spark-ut' / 'scala' / 'pkg').mkdir(parents=True)
+        self.assertNotIn(str(main_only), discover_shim_modules(str(self.root)))
+
+    def test_range_precedence_exact_then_newer_min_spark(self):
+        graph = {'330': None, '340': '330', '350': '340',
+                 '400': None, '420': '400'}
+        old = self.scoped_source('test', 'spark-ut', 'Pick.scala',
+                                 '{"minSpark":"330","ossOnly":true}')
+        newer = self.scoped_source('test', 'spark340', 'Pick.scala',
+                                   '{"minSpark":"340","ossOnly":true}')
+        exact = self.scoped_source('test', 'spark420', 'Pick.scala',
+                                   '{"spark":["420"],"carryForward":"none"}')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Pick.scala'
+        self.assertEqual(resolve_sources(graph, variants, '330')[logical].physical_path,
+                         str(old))
+        self.assertEqual(resolve_sources(graph, variants, '400')[logical].physical_path,
+                         str(newer))
+        self.assertEqual(resolve_sources(graph, variants, '420')[logical].physical_path,
+                         str(exact))
+        self.assertEqual(resolve_sources(graph, variants, '420')[logical].selector_kind,
+                         'exact')
+
+    def test_range_equal_distance_conflict_is_ambiguous(self):
+        graph = {'340': None, '350': '340', '420': '350'}
+        self.scoped_source('test', 'spark-ut', 'Dup.scala',
+                           '{"minSpark":"330","ossOnly":true}')
+        self.scoped_source('test', 'spark340', 'Dup.scala',
+                           '{"minSpark":"330","ossOnly":true}')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        with self.assertRaisesRegex(ValueError, 'Ambiguous shim sources'):
+            resolve_sources(graph, variants, '420')
+
+    def test_range_resolution_survives_dropped_min_target(self):
+        graph = {'340': None, '350': '340', '400': None, '420': '400'}
+        shared = self.scoped_source('test', 'spark-ut', 'Survives.scala',
+                                    '{"minSpark":"330","ossOnly":true}')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Survives.scala'
+        for target in ('340', '350', '400', '420'):
+            selection = resolve_sources(graph, variants, target)[logical]
+            self.assertEqual(selection.physical_path, str(shared))
+            self.assertEqual(selection.selector_kind, 'range')
+
+    def test_range_selector_respects_max_spark_bound(self):
+        graph = {'330': None, '340': '330', '350': '340',
+                 '400': None, '420': '400'}
+        shared = self.scoped_source('test', 'spark-ut', 'Bounded.scala',
+                                    '{"minSpark":"330","maxSpark":"359",'
+                                    '"ossOnly":true}')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Bounded.scala'
+        for target in ('330', '340', '350'):
+            self.assertEqual(resolve_sources(graph, variants, target)[logical].physical_path,
+                             str(shared))
+        for target in ('400', '420'):
+            self.assertNotIn(logical, resolve_sources(graph, variants, target))
+
+    def test_range_selector_rejected_on_versioned_source_path(self):
+        self.scoped_source('test', 'spark-ut', 'spark400/Specific.scala',
+                           '{"minSpark":"330","ossOnly":true}')
+        with self.assertRaisesRegex(ValueError, 'versioned source paths require '
+                                            'carryForward none'):
+            scan_module_sources(str(self.module), self.graph)
+
+    def test_range_selector_rejected_in_main_scope(self):
+        self.source('330', 'MainRange.scala',
+                    '{"minSpark":"330","ossOnly":true}')
+        with self.assertRaisesRegex(ValueError, 'only allowed under src/test/'):
+            scan_module_sources(str(self.module), self.graph)
 
 
 if __name__ == '__main__':
