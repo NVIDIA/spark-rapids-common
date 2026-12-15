@@ -14,7 +14,7 @@
 
 name: Workflow suite selector
 description: Select required jobs for pull_request or a copied PR-head push
-# Supports normal pull_request merge refs and push events on pull-request/<number>.
+# Only pull_request merge refs and push events on pull-request/<number> can select workloads.
 # Checks the PR head, plus the event base for pull_request runs.
 # The caller authorizes CI execution; this action does not check review/comment approval.
 # Checkout github.sha first; grant contents: read and pull-requests: read.
@@ -40,7 +40,7 @@ inputs:
     description: Caller job ID for this selector, always included in required-jobs
     required: true
   allow-closed-pr:
-    description: Allow a matching closed pull request to require only the selector
+    description: Allow a matching closed PR to require only the selector on the first pull_request attempt
     default: 'false'
   github-token:
     description: Token with read access to PR metadata and files

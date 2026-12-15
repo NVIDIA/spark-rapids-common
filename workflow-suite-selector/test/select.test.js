@@ -11,6 +11,9 @@ const open = {number: 17, state: 'open', merged: false, title: 'Update dependenc
   head: branch('sync', 'a'), base: branch('release/01.02', 'b'),
   changed_files: 1};
 const closed = {...open, state: 'closed'};
+const merged = {...closed, merged: true, title: 'Automated sync [bot]'};
+const mergeRef = `refs/pull/${open.number}/merge`;
+const baseRef = `refs/heads/${open.base.ref}`;
 const catalog = {suites: {unit: {paths: ['src/'], jobs: ['test']}}};
 
 function fixture(reads = [closed], event = 'pull_request') {
@@ -19,7 +22,7 @@ function fixture(reads = [closed], event = 'pull_request') {
   const files = [{filename: 'src/example'}];
   const openPulls = [{number: 18, head: branch('other', 'e')}];
   const context = event === 'pull_request' ?
-    {eventName: event, repo, ref: 'refs/pull/17/merge', sha: 'c'.repeat(40),
+    {eventName: event, repo, ref: mergeRef, sha: 'c'.repeat(40),
       payload: {pull_request: structuredClone(open)}} :
     {eventName: event, repo, ref: 'refs/heads/pull-request/17', actor: 'copy-pr-bot[bot]',
       sha: open.head.sha, payload: {deleted: false, after: open.head.sha}};
@@ -48,16 +51,77 @@ function fixture(reads = [closed], event = 'pull_request') {
   return {args, fetched, files, openPulls, outputs, run: () => select(args)};
 }
 
-for (const [label, reads] of [['already closed without merge', [closed]], ['closed during selection', [open, closed]],
-  ['merged automation PR', [{...closed, merged: true, title: 'Automated sync [bot]'}]]]) {
+function prWithRef(reads, ref) {
+  const f = fixture(reads);
+  f.args.context.ref = ref;
+  return f;
+}
+
+for (const [label, reads, ref] of [
+  ['already closed without merge', [closed], mergeRef],
+  ['closed during selection', [open, closed], mergeRef],
+  ['merged automation PR', [merged], mergeRef],
+  ['merged before startup on the base ref', [merged], baseRef],
+  ['closed with its PR head ref', [closed], 'refs/pull/17/head'],
+  ['closed with an empty ref', [closed], ''],
+  ['closed with an unset ref', [closed], undefined],
+]) {
   test(`pull_request: ${label} requires only selector`, async () => {
-    const f = fixture([...reads]);
+    const f = prWithRef([...reads], ref);
     await f.run();
     assert.deepEqual(f.outputs, {suites: [], 'required-jobs': ['select']});
     assert.match(f.args.core.summary.text, /closed before selection/);
     assert.deepEqual(f.fetched, reads.length === 1 ? ['get', 'open PRs'] : ['get', 'files', 'get', 'open PRs']);
   });
 }
+
+test('open PRs require their merge ref before listing files, even with the closed opt-in', async () => {
+  for (const ref of [baseRef, 'refs/pull/17/head', '', undefined, 'refs/pull/18/merge']) {
+    const f = prWithRef([open, closed], ref);
+    await assert.rejects(f.run(), /requires an open pull_request merge ref/);
+    assert.deepEqual(f.fetched, ['get']);
+    assert.deepEqual(f.outputs, {});
+  }
+});
+
+test('non-merge refs fail before any API call without a first-attempt opt-in', async () => {
+  for (const overrides of [{allowClosedPr: undefined}, {allowClosedPr: 'false'},
+    {runAttempt: '2'}, {runAttempt: undefined}]) {
+    const f = prWithRef([merged], baseRef);
+    Object.assign(f.args, overrides);
+    await assert.rejects(f.run(), {message: 'Suite selection requires an open pull_request merge ref'});
+    assert.deepEqual(f.fetched, []);
+    assert.deepEqual(f.outputs, {});
+  }
+});
+
+test('only an explicitly merged PR can use its base branch ref', async () => {
+  for (const value of [false, undefined, 'true']) {
+    const f = prWithRef([{...closed, merged: value}], baseRef);
+    await assert.rejects(f.run(), /eligible closed PR/);
+    assert.deepEqual(f.fetched, ['get']);
+    assert.deepEqual(f.outputs, {});
+  }
+});
+
+test('a closed PR cannot use an unrelated or malformed ref', async () => {
+  for (const ref of ['refs/heads/other', 'refs/pull/18/head', 'refs/pull/18/merge', 'refs/tags/v1',
+    'invalid', null, false, 0, []]) {
+    const f = prWithRef([merged], ref);
+    await assert.rejects(f.run(), /eligible closed PR/);
+    assert.deepEqual(f.outputs, {});
+  }
+});
+
+test('a base ref cannot substitute for a valid event PR number', async () => {
+  for (const number of [undefined, '17', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const f = prWithRef([merged], baseRef);
+    f.args.context.payload.pull_request.number = number;
+    await assert.rejects(f.run(), /valid pull_request number/);
+    assert.deepEqual(f.fetched, []);
+    assert.deepEqual(f.outputs, {});
+  }
+});
 
 for (const event of ['pull_request', 'push']) {
   test(`${event}: open marked PR still selects the affected workload`, async () => {
@@ -117,8 +181,7 @@ for (const [label, change] of Object.entries({
   test(`closed exception rejects ${label}, before and after listing`, async () => {
     const bad = structuredClone(closed);
     change(bad);
-    for (const reads of [[bad], [open, bad]]) {
-      const f = fixture(reads);
+    for (const f of [fixture([bad]), fixture([open, bad]), prWithRef([{...bad, merged: true}], baseRef)]) {
       await assert.rejects(f.run());
       assert.deepEqual(f.outputs, {});
     }
@@ -176,10 +239,11 @@ test('waiver requires successful enumeration and no open PR sharing the SHA, on 
   for (const change of [f => {f.openPulls.push({number: 21, head: {...open.head, ref: 'other'}});},
     f => {f.openPulls.push({number: 22, head: null});},
     f => {f.args.github.rest.pulls.list = async () => {throw Error('403');};}]) {
-    const f = fixture();
-    change(f);
-    await assert.rejects(f.run());
-    assert.deepEqual(f.outputs, {});
+    for (const f of [fixture(), prWithRef([merged], baseRef)]) {
+      change(f);
+      await assert.rejects(f.run());
+      assert.deepEqual(f.outputs, {});
+    }
   }
 });
 
