@@ -66,10 +66,8 @@ function selectSuites(files, config) {
 function pullNumber(context) {
   if (context.eventName === 'pull_request') {
     const number = context.payload?.pull_request?.number;
-    if (Number.isSafeInteger(number) && number > 0 && context.ref === `refs/pull/${number}/merge`) {
-      return number;
-    }
-    throw new Error('Suite selection requires an open pull_request merge ref');
+    if (Number.isSafeInteger(number) && number > 0) return number;
+    throw new Error('Suite selection requires a valid pull_request number');
   }
   const match = context.eventName === 'push' &&
     /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref || '');
@@ -77,10 +75,14 @@ function pullNumber(context) {
   return Number(match[1]);
 }
 
-function isClosedEventPr(pr, context, allowClosedPr, attempt) {
-  if (allowClosedPr !== 'true' || attempt !== '1' || context.eventName !== 'pull_request' ||
-      pr.state !== 'closed' || !/^[0-9a-f]{40}$/.test(pr.head.sha) ||
+function isClosedEventPr(pr, context) {
+  if (pr.state !== 'closed' || !/^[0-9a-f]{40}$/.test(pr.head.sha) ||
       !/^[0-9a-f]{40}$/.test(pr.base.sha)) return false;
+  // A PR merged before startup can have the target branch ref instead of the test merge ref.
+  const pullRef = `refs/pull/${pr.number}`;
+  const refs = [undefined, '', `${pullRef}/merge`, `${pullRef}/head`];
+  if (pr.merged === true) refs.push(`refs/heads/${pr.base.ref}`);
+  if (!refs.includes(context.ref)) return false;
   const repo = `${context.repo.owner}/${context.repo.repo}`;
   const eventPr = context.payload.pull_request;
   return pr.base.repo?.full_name === repo && eventPr.base?.repo?.full_name === repo &&
@@ -105,11 +107,16 @@ async function select({github, context, core, catalog, baseBranch, selectorJob, 
     throw new Error('allow-closed-pr must be true or false');
   }
   const params = {...context.repo, pull_number: pullNumber(context)};
+  const eventPr = context.eventName === 'pull_request' ? context.payload.pull_request : undefined;
+  const canSkipClosed = eventPr && allowClosedPr === 'true' && runAttempt === '1';
+  const nonMergeRef = eventPr && context.ref !== `refs/pull/${params.pull_number}/merge`;
+  const mergeRefError = 'Suite selection requires an open pull_request merge ref';
+  if (nonMergeRef && !canSkipClosed) throw new Error(mergeRefError);
+
   const {data: pr} = await github.rest.pulls.get(params);
   // Check runs share a head SHA; another target branch must not waive this branch's tests.
   if (pr.base.ref !== baseBranch) throw new Error(`Suite selection only supports PRs targeting ${baseBranch}`);
-  // pull_request runs test a merge commit; the event identifies its source head and base.
-  const eventPr = context.eventName === 'pull_request' ? context.payload.pull_request : undefined;
+  // For pull_request runs the event identifies the source head, not the checked-out merge commit.
   const headSha = eventPr ? eventPr.head?.sha : context.sha;
   if (pr.number !== params.pull_number || headSha !== pr.head.sha) {
     throw new Error('Workflow does not match the PR number and head');
@@ -120,6 +127,7 @@ async function select({github, context, core, catalog, baseBranch, selectorJob, 
   let current = pr;
   let suites;
   if (pr.state === 'open') {
+    if (nonMergeRef) throw new Error(mergeRefError);
     const files = await github.paginate(github.rest.pulls.listFiles, {...params, per_page: 100});
     // GitHub caps this endpoint at 3,000 files. Incomplete detection must not skip tests.
     if (files.length !== pr.changed_files) throw new Error('Incomplete PR file list');
@@ -131,7 +139,7 @@ async function select({github, context, core, catalog, baseBranch, selectorJob, 
     }
   }
   if (current.state !== 'open') {
-    if (!isClosedEventPr(current, context, allowClosedPr, runAttempt)) {
+    if (!canSkipClosed || !isClosedEventPr(current, context)) {
       throw new Error('Workflow does not match the head of an open PR or an eligible closed PR');
     }
     await assertNoOpenHead(github, context.repo, current.head.sha);

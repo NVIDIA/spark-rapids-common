@@ -4,11 +4,17 @@ Select test suites from the full PR diff and output the jobs that must pass.
 
 **Supported workflows:**
 
-- Normal `pull_request` events on `refs/pull/<number>/merge`. GitHub runs the merge
-  commit. The event's source head and base must match the PR. By default, the PR
-  must stay open. See the [`allow-closed-pr` input](action.yml) for the exception.
+- Open `pull_request` runs require `refs/pull/<number>/merge`. The event's source
+  head and base must match the PR. By default, the PR must stay open.
 - `push` events on `pull-request/<number>` in the PR's base repository. The pushed
   commit must equal the current open PR head.
+
+With [`allow-closed-pr: 'true'`](action.yml), the first `pull_request` attempt can
+require only the selector if the PR has closed. The event and PR must still match.
+GitHub must return fewer than 100 open PRs with no pagination link, and none may
+share the head SHA. A closed PR can have its own merge or head ref
+(`refs/pull/<number>/merge` or `refs/pull/<number>/head`), or an empty or unset
+ref. Only a merged PR can use `refs/heads/<base-branch>`.
 
 The PR must target the supplied `base-branch`. `pull_request_target`,
 `workflow_dispatch`, and `merge_group` are not supported. Check out `github.sha`
