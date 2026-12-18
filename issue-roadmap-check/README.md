@@ -82,7 +82,7 @@ name: Pre-merge issue Roadmap check
 
 on:
   pull_request_target:
-    types: [opened, edited, reopened, ready_for_review, synchronize]
+    types: [opened, edited, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -95,10 +95,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.user.type != 'Bot')
+       !contains(github.event.pull_request.title, '[bot]'))
     concurrency:
       group: issue-roadmap-check-${{ github.event.pull_request.number || inputs.pr_number }}
-      cancel-in-progress: false
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

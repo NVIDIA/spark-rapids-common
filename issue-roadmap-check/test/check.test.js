@@ -66,7 +66,7 @@ function http(status) {
 
 function fixture() {
   const pr = {number: 123, state: 'open', user: {type: 'User'}, head: {sha: head}, base: {sha: base, ref: 'main'},
-    body: '', html_url: prUrl, title: '[bot] Human PR'};
+    body: '', html_url: prUrl, title: 'Human PR'};
   const context = {
     eventName: 'pull_request_target',
     workflow: defaultWorkflow,
@@ -235,8 +235,8 @@ test('unrelated events skip before making requests', async () => {
   }
 });
 
-test('skip a live bot PR, a closed PR or a missing PR', async () => {
-  for (const change of [{user: {type: 'Bot'}}, {state: 'closed'}, null]) {
+test('skip PRs with [bot] in the live title, closed PRs and missing PRs', async () => {
+  for (const change of [{title: '[bot] Update'}, {title: 'Update [BoT]'}, {state: 'closed'}, null]) {
     const f = fixture();
     f.api.get = () => { if (!change) throw http(404); return {...f.pr, ...change}; };
     await f.run('skipped');
@@ -244,10 +244,20 @@ test('skip a live bot PR, a closed PR or a missing PR', async () => {
   }
 });
 
+test('check unmarked titles regardless of the PR author', async () => {
+  for (const user of [{type: 'Bot'}, {type: 'User', login: 'nvauto'}]) {
+    const f = fixture();
+    f.pr.user = user;
+    f.pr.title = 'Update bot configuration';
+    await f.run('missing');
+  }
+});
+
 test('validate manual and event PR numbers', async () => {
   for (const number of ['', '0', '00123', ' 123', '123 ', '123\n', '+123', '12x', '9007199254740993', '123']) {
     const f = fixture();
     f.context.eventName = 'workflow_dispatch';
+    f.pr.title = 'Update [bot]';
     f.env.PR_NUMBER = number;
     await f.run(number === '123' ? 'missing' : 'error');
     if (number !== '123') assert.deepEqual(f.calls, []);
@@ -303,7 +313,8 @@ test('only opened and edited PRs with a closing hint wait once for references', 
     '',
     'No linked closing issues require a Roadmap.',
     '',
-    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow below and refresh this page after it finishes to get the latest status.**`,
+    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. Please manually refresh this PR page to see ` +
+      'the latest result after the workflow completes if this comment does not update automatically.**',
   ]);
   assert.deepEqual(f.clients, []);
   for (const action of ['reopened', 'synchronize', 'ready_for_review']) {
@@ -371,7 +382,8 @@ test('empty fields and absent items fail the job; passing first check stays sile
   assert.deepEqual(lines.slice(0, 4), [marker, '### 🟢 Issue Roadmap check', '', '| Linked Issue | Current Roadmap |']);
   assert.match(lines[5], /\| \[#7\]\(.*\) Fix issue 7 \| 26\.12 \|/);
   assert.equal(lines.at(-1),
-    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow below and refresh this page after it finishes to get the latest status.**`);
+    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. Please manually refresh this PR page to see ` +
+      'the latest result after the workflow completes if this comment does not update automatically.**');
 });
 
 test('render workflow rerun note with escaped name, optional run URL, and fallback name', async () => {
@@ -397,7 +409,8 @@ test('render workflow rerun note with escaped name, optional run URL, and fallba
       '| Linked Issue | Current Roadmap |',
     ]);
     assert.equal(lines.at(-1),
-      `**Note: Please rerun the ${expectedRef} workflow below and refresh this page after it finishes to get the latest status.**`);
+      `**Note: Please rerun the ${expectedRef} workflow. Please manually refresh this PR page to see ` +
+        'the latest result after the workflow completes if this comment does not update automatically.**');
   }
 });
 

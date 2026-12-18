@@ -451,7 +451,8 @@ function renderComment(issues, roadmaps, version, missing, workflow, runUrl) {
   const workflowName = cell(nonempty(workflow) ? workflow : 'Issue Roadmap check');
   const workflowRef = runUrl ? `[${workflowName}](${runUrl})` : `"${workflowName}"`;
   lines.push('',
-    `**Note: Please rerun the ${workflowRef} workflow below and refresh this page after it finishes to get the latest status.**`);
+    `**Note: Please rerun the ${workflowRef} workflow. Please manually refresh this PR page to see ` +
+    'the latest result after the workflow completes if this comment does not update automatically.**');
   return lines.join('\n');
 }
 
@@ -497,7 +498,7 @@ async function resolvePull(github, context, options) {
   const repo = {owner, repo: repoName};
   configureRequests(github);
   const pull = await openPull(github, repo, number);
-  if (!pull || (eventName === 'pull_request_target' && pull.user.type === 'Bot')) return null;
+  if (!pull || (eventName === 'pull_request_target' && /\[bot\]/i.test(pull.title))) return null;
 
   const sha = pull.head.sha;
   const workflow = nonempty(context.workflow) ? context.workflow : null;
