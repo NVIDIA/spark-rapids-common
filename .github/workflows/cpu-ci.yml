@@ -79,6 +79,26 @@ jobs:
       - name: Test workflow suite selection with mocked PRs
         run: node --test workflow-suite-selector/test/*.test.js
 
+  issue-roadmap-check:
+    name: Issue Roadmap tests
+    needs: select
+    if: contains(fromJSON(needs.select.outputs.suites), 'issue-roadmap-check')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout PR merge commit
+        uses: NVIDIA/spark-rapids-common/checkout@main
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test Issue Roadmap checks with mocked GitHub APIs
+        run: node --test issue-roadmap-check/test/*.test.js
+
   runner-fallback:
     name: Runner fallback tests
     needs: select
@@ -161,7 +181,7 @@ jobs:
   gate:
     name: CPU CI gate
     if: always()
-    needs: [select, image-tooling, runner-fallback, shimpler, sonar-check, spark-home]
+    needs: [select, image-tooling, issue-roadmap-check, runner-fallback, shimpler, sonar-check, spark-home]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
