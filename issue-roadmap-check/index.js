@@ -20,7 +20,6 @@ const {setTimeout: sleep} = require('node:timers/promises');
 
 const apiUrl = 'https://api.github.com';
 const marker = '<!-- issue-roadmap-reminder:v1 -->';
-const checkboxHint = ' (toggle to refresh Roadmap status)';
 const bot = 'github-actions[bot]';
 const repositoryPattern = /^[a-zA-Z0-9-]+\/(?!\.\.?$)[a-zA-Z0-9_.-]+$/;
 const shaPattern = /^[0-9a-f]{40}$/i;
@@ -40,47 +39,27 @@ function optionsFromEnv(env) {
     repository: env.GITHUB_REPOSITORY,
     get projectToken() { return env.PROJECT_TOKEN; },
     projectUrl: env.PROJECT_URL ?? 'https://github.com/orgs/NVIDIA/projects/4',
-    statusContext: env.STATUS_CONTEXT ?? 'issue-roadmap-check',
-    cooldownSeconds: env.COOLDOWN_SECONDS ?? '3',
     suggestVersion: env.SUGGEST_VERSION ?? 'true',
     prNumber: env.PR_NUMBER,
   };
 }
 
-function retryDelay(error, attempt, now) {
-  const status = error.status;
-  const headers = error.response?.headers;
-  const after = headers?.['retry-after'] ?? headers?.['Retry-After'];
-  const network = status === undefined && (['AbortError', 'TimeoutError'].includes(error.name) ||
-    error.message === 'fetch failed' || ['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT',
-      'EAI_AGAIN', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error.cause?.code ?? error.code));
-  if (!(network || status === 408 || status === 429 || (status >= 500 && status < 600) ||
-      (status === 403 && after != null))) return null;
-  if (after != null && /^\d+$/.test(String(after).trim())) return Number(after) * 1000;
-  const date = Date.parse(after);
-  return Number.isFinite(date) ? Math.max(0, date - now()) : 1000 * 2 ** attempt;
-}
-
-// Pagination rebuilds requests from Link URLs. Guard every page and give each
-// attempt a fresh deadline without replacing Octokit's authentication or proxy.
-function configureRequests(client, wait, now) {
+// Pagination rebuilds requests from Link URLs. Guard every page with a bounded
+// deadline without replacing Octokit's authentication, retries, or proxy.
+function configureRequests(client) {
   client.hook.wrap('request', async (request, options) => {
     ensure(new URL(options.url, options.baseUrl).origin === apiUrl, 'Invalid GitHub API origin.');
-    const read = options.method === 'GET' ||
-      (options.method === 'POST' && /^\s*query\b/.test(options.query));
-    for (let attempt = 0; ; attempt++) {
-      try {
-        // Inner hooks are bound to this options object.
-        options.request = {...options.request, redirect: 'error', signal: AbortSignal.timeout(30000)};
-        return await request(options);
-      } catch (error) {
-        // Octokit's paginator otherwise treats a 409 as an empty repository.
-        if (error.status === 409) throw new CheckError('GitHub API returned HTTP 409.');
-        if (!read || attempt === 2) throw error;
-        const delay = retryDelay(error, attempt, now);
-        if (delay === null || delay > 60000) throw error;
-        await wait(delay);
-      }
+    // Keep retry-exempt status codes working despite actions/github-script#732,
+    // while preserving explicit request.retries = 0 on non-idempotent writes.
+    const {retries, ...rest} = options.request ?? {};
+    options.request = {...rest, ...(retries === 0 ? {retries: 0} : {}),
+      redirect: 'error', signal: AbortSignal.timeout(30000)};
+    try {
+      return await request(options);
+    } catch (error) {
+      // Octokit's paginator otherwise treats a 409 as an empty repository.
+      if (error.status === 409) throw new CheckError('GitHub API returned HTTP 409.');
+      throw error;
     }
   });
 }
@@ -109,57 +88,15 @@ function parseProject(url) {
   return {owner: match[1] === 'orgs' ? 'organization' : 'user', login: match[2], number: Number(match[3])};
 }
 
-function checkboxLabel(project) {
-  return `All linked closing issues have a Roadmap set in ${project.login}/projects/${project.number}`;
-}
-
-function checkbox(body, project) {
-  if (typeof body !== 'string' || body.split(marker).length !== 2) return null;
-  const label = checkboxLabel(project);
-  // Keep previously posted reminders clickable until their next refresh.
-  const labels = [label, label + checkboxHint, label + ' (check to re-verify)'];
-  let found = null;
-  let fence = null;
-  for (const {0: line, index} of body.matchAll(/[^\r\n]+/g)) {
-    if (fence) {
-      if (fence.test(line)) fence = null;
-      continue;
-    }
-    const marks = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (marks) {
-      fence = new RegExp(`^ {0,3}${marks[0]}{${marks.length},}[ \\t]*$`);
-      continue;
-    }
-    const task = /^- \[([ xX])\] (.*)$/s.exec(line);
-    if (!task || !labels.includes(task[2])) continue;
-    if (found) return null;
-    found = {index: index + 3, checked: task[1] !== ' '};
-  }
-  return found;
-}
-
 function eventNumber({eventName, payload}, options) {
-  const {action, changes, comment, issue} = payload;
-  let number;
+  const {action} = payload;
   if (eventName === 'workflow_dispatch') {
     ensure(/^[1-9]\d*$/.test(options.prNumber) && positive(Number(options.prNumber)), 'Invalid pr-number.');
     return Number(options.prNumber);
   }
-  if (eventName === 'pull_request_target') {
-    if (!['opened', 'edited', 'reopened', 'ready_for_review', 'synchronize'].includes(action)) return null;
-    if (action === 'edited' && !Object.hasOwn(changes ?? {}, 'body') && !Object.hasOwn(changes ?? {}, 'base')) return null;
-    number = payload.number ?? payload.pull_request?.number;
-  } else if (eventName === 'issue_comment' && action === 'edited') {
-    if (!issue?.pull_request || comment?.user?.login !== bot) return null;
-    const project = parseProject(options.projectUrl);
-    const before = checkbox(changes?.body?.from, project);
-    const after = checkbox(comment.body, project);
-    if (!before || !after || before.checked === after.checked) return null;
-    ensure(positive(comment.id), 'Invalid comment ID.');
-    number = issue.number;
-  } else {
-    return null;
-  }
+  if (eventName !== 'pull_request_target') return null;
+  if (!['opened', 'edited', 'reopened', 'ready_for_review', 'synchronize'].includes(action)) return null;
+  const number = payload.number ?? payload.pull_request?.number;
   ensure(positive(number), 'Invalid event PR number.');
   return number;
 }
@@ -294,7 +231,7 @@ async function suggestedVersion(github, repo, pull) {
     const releases = [...text.matchAll(/^## Release v(\d{2}\.(?:0[1-9]|1[0-2]))\.\d+[ \t]*$/gm)];
     return releases.length === 1 ? releases[0][1] : null;
   } catch {
-    // The suggestion never affects the check.
+    // The target branch version never affects the check.
     return null;
   }
 }
@@ -307,22 +244,17 @@ function cell(text) {
     .replace(/:\/\/|www\./gi, '\u200b$&\u200b').replace(/[\\|[\]`*_~]/g, '\\$&');
 }
 
-function renderComment(repository, project, issues, roadmaps, version, missing) {
-  const label = checkboxLabel(project);
+function renderComment(repository, issues, roadmaps, version, missing, workflow, runUrl) {
   const lines = [
     marker,
-    '### Issue Roadmap check',
-    '',
-    missing ? `- [ ] ${label}${checkboxHint}` : `- [x] ${label}`,
-    '',
-    'Check or uncheck this box to rerun the workflow and fetch the latest Roadmap status for each issue. ' +
-      'The checkbox shows the last result. This action never assigns a Roadmap.',
+    `### ${missing ? '🔴' : '🟢'} Issue Roadmap check`,
     '',
   ];
+  if (missing) lines.push('Please set the issue Roadmap before merging this PR.', '');
   if (!issues.size) {
     lines.push('No linked closing issues require a Roadmap.');
   } else {
-    lines.push('| Linked Issue | Current Roadmap |' + (version ? ' Suggested (Ref Only) |' : ''),
+    lines.push('| Linked Issue | Current Roadmap |' + (version ? ' Current target branch version |' : ''),
       '| --- | --- |' + (version ? ' --- |' : ''));
     for (const [id, issue] of issues) {
       const name = issue.repository.nameWithOwner;
@@ -332,6 +264,10 @@ function renderComment(repository, project, issues, roadmaps, version, missing) 
       lines.push(`| ${link} ${cell(issue.title)} | ${value} |` + (version ? ` ${version} |` : ''));
     }
   }
+  const workflowName = cell(nonempty(workflow) ? workflow : 'Issue Roadmap check');
+  const workflowRef = runUrl ? `[${workflowName}](${runUrl})` : `"${workflowName}"`;
+  lines.push('',
+    `**Note: Please rerun the ${workflowRef} workflow below and refresh this page after it finishes to get the latest status.**`);
   return lines.join('\n');
 }
 
@@ -344,20 +280,11 @@ async function findFirst(github, method, params, matches) {
   return null;
 }
 
-async function stickyComment(github, repo, number, commentId) {
+async function stickyComment(github, repo, number) {
   const comment = await findFirst(github, github.rest.issues.listComments, {...repo, issue_number: number},
-    row => (!commentId || row.id === commentId) && row.user?.login === bot && row.body?.includes(marker));
+    row => row.user?.login === bot && row.body?.includes(marker));
   if (comment) ensure(positive(comment.id), 'Invalid comment ID.');
   return comment;
-}
-
-async function recentStatus(github, repo, sha, context, seconds, now) {
-  // Newest first. An ineligible status must not expose an older result.
-  const status = await findFirst(github, github.rest.repos.listCommitStatusesForRef, {...repo, ref: sha},
-    row => row.context === context);
-  if (!['success', 'failure'].includes(status?.state) || !/(Z|[+-]\d\d:\d\d)$/.test(status.updated_at)) return null;
-  const age = now() - Date.parse(status.updated_at);
-  return age >= 0 && age < seconds * 1000 ? status.state : null;
 }
 
 async function openPull(github, repo, number) {
@@ -374,19 +301,8 @@ async function openPull(github, repo, number) {
   return pull;
 }
 
-function statusTarget(repository, number, comment, pull) {
-  const root = `https://github.com/${repository}`;
-  const target = comment?.html_url;
-  if (typeof target === 'string' && target.startsWith(root + '/')) {
-    const path = target.slice(root.length);
-    if (new RegExp(`^/(pull|issues)/${number}#issuecomment-[0-9]+$`).test(path)) return target;
-  }
-  ensure(pull.html_url === `${root}/pull/${number}`, 'Invalid PR URL.');
-  return pull.html_url;
-}
-
-async function resolvePull(github, context, options, wait, now) {
-  const {repository, statusContext, cooldownSeconds, suggestVersion} = options;
+async function resolvePull(github, context, options) {
+  const {repository, suggestVersion} = options;
   const {eventName, payload} = context;
   const number = eventNumber(context, options);
   if (!number) return null;
@@ -394,66 +310,17 @@ async function resolvePull(github, context, options, wait, now) {
   ensure(nonempty(repository) && repositoryPattern.test(repository), 'Invalid GITHUB_REPOSITORY.');
   const [owner, repoName] = repository.split('/');
   const repo = {owner, repo: repoName};
-  configureRequests(github, wait, now);
+  configureRequests(github);
   const pull = await openPull(github, repo, number);
   if (!pull || (eventName === 'pull_request_target' && pull.user.type === 'Bot')) return null;
 
   const sha = pull.head.sha;
-  const commentId = eventName === 'issue_comment' ? payload.comment.id : null;
-  const validContext = nonempty(statusContext) && !/[\p{C}\p{Z}]/u.test(statusContext.replaceAll(' ', ''));
+  const workflow = nonempty(context.workflow) ? context.workflow : null;
+  const runUrl = positive(context.runId) ? `https://github.com/${repository}/actions/runs/${context.runId}` : null;
   return {
-    github, repo, repository, number, pull, sha, eventName, payload, commentId,
-    statusContext, validContext, cooldownSeconds, suggestVersion,
-    getComment: () => stickyComment(github, repo, number, commentId),
+    github, repo, repository, number, pull, sha, eventName, payload, suggestVersion, workflow, runUrl,
     stillCurrent: async () => (await openPull(github, repo, number))?.head.sha === sha,
   };
-}
-
-function validateCheckOptions({validContext, cooldownSeconds, suggestVersion}) {
-  ensure(validContext, 'Invalid status-context.');
-  ensure(/^\d+$/.test(cooldownSeconds) && Number.isSafeInteger(Number(cooldownSeconds)), 'Invalid cooldown-seconds.');
-  ensure(/^(true|false)$/i.test(suggestVersion), 'Invalid suggest-version.');
-}
-
-// A failed write may have succeeded. Share the attempt guards with error recovery.
-function createPullWriter({github, repo, sha, statusContext, stillCurrent}) {
-  let attemptedBody;
-  let statusAttempted = false;
-
-  async function update(comment, body) {
-    if (body === attemptedBody) return;
-    attemptedBody = body;
-    await github.rest.issues.updateComment({...repo, comment_id: comment.id, body});
-  }
-
-  async function restore(comment, task, checked) {
-    if (!await stillCurrent()) return false;
-    const {body} = comment;
-    await update(comment, body.slice(0, task.index) + (checked ? 'x' : ' ') + body.slice(task.index + 1));
-    return true;
-  }
-
-  async function publish(state, description, target) {
-    if (statusAttempted || !await stillCurrent()) return false;
-    statusAttempted = true;
-    await github.rest.repos.createCommitStatus({...repo, sha, context: statusContext, state, description,
-      ...(target && {target_url: target})});
-    return true;
-  }
-
-  return {update, restore, publish};
-}
-
-async function handleCooldown(pr, writes, project, comment, now) {
-  const {github, repo, sha, statusContext, cooldownSeconds} = pr;
-  if (!pr.commentId || !Number(cooldownSeconds)) return null;
-  const state = await recentStatus(github, repo, sha, statusContext, Number(cooldownSeconds), now);
-  if (!state) return null;
-
-  const task = checkbox(comment.body, project);
-  const checked = state === 'success';
-  if (task && task.checked !== checked && !await writes.restore(comment, task, checked)) return 'skipped';
-  return 'cooldown';
 }
 
 async function findClosingIssues({github, repo, number, eventName, payload, pull}, comment, wait) {
@@ -467,95 +334,56 @@ async function findClosingIssues({github, repo, number, eventName, payload, pull
   return issues;
 }
 
-async function queryRoadmaps(getOctokit, options, project, issues, wait, now) {
+async function queryRoadmaps(getOctokit, options, project, issues) {
   if (!issues.size) return new Map();
   const token = options.projectToken;
   ensure(nonempty(token), 'A required GitHub token is missing.');
   const client = getOctokit(token, {baseUrl: apiUrl});
-  configureRequests(client, wait, now);
+  configureRequests(client);
   return readRoadmaps(client, project, [...issues.keys()]);
 }
 
-async function syncStickyComment(pr, writes, project, comment, {issues, roadmaps, missing}) {
-  if (!comment && !missing) return {comment};
-  const {github, repo, number, repository, pull, suggestVersion} = pr;
+async function syncStickyComment(pr, comment, {issues, roadmaps, missing}) {
+  if (!comment && !missing) return {skipped: false};
+  const {github, repo, number, repository, pull, suggestVersion, workflow, runUrl} = pr;
   const version = issues.size && suggestVersion.toLowerCase() === 'true' ?
     await suggestedVersion(github, repo, pull) : null;
-  const body = renderComment(repository, project, issues, roadmaps, version, missing);
-  if (body === comment?.body) return {comment};
+  const body = renderComment(repository, issues, roadmaps, version, missing, workflow, runUrl);
+  if (body === comment?.body) return {skipped: false};
   if (!await pr.stillCurrent()) return {skipped: true};
   if (comment) {
-    await writes.update(comment, body);
+    await github.rest.issues.updateComment({...repo, comment_id: comment.id, body});
   } else {
-    ({data: comment} = await github.rest.issues.createComment({...repo, issue_number: number, body}));
+    // A timed-out createComment may have succeeded; never retry it into a duplicate comment.
+    await github.rest.issues.createComment({...repo, issue_number: number, body, request: {retries: 0}});
   }
-  return {comment};
+  return {skipped: false};
 }
 
-async function publishResult(pr, writes, comment, {issues, missing}) {
-  if (missing) {
-    const target = statusTarget(pr.repository, pr.number, comment, pr.pull);
-    return await writes.publish('failure', 'One or more linked closing issues need a Roadmap.', target) ?
-      'missing' : 'skipped';
-  }
-  const description = issues.size ? 'All linked closing issues have a Roadmap.' :
-    'No linked closing issues require a Roadmap.';
-  if (!await writes.publish('success', description)) return 'skipped';
-  return issues.size ? 'passed' : 'no_issues';
-}
-
-async function recoverFromError(pr, writes, project, core) {
-  if (pr.validContext) {
-    try {
-      await writes.publish('error', 'Unable to check issue Roadmaps.');
-    } catch {
-      core.warning('Could not publish the error status.');
-    }
-  }
-  if (pr.commentId && project && checkbox(pr.payload.comment.body, project)?.checked) {
-    try {
-      const comment = await pr.getComment();
-      const task = checkbox(comment?.body, project);
-      if (task?.checked) await writes.restore(comment, task, false);
-    } catch {
-      core.warning('Could not restore the Roadmap checkbox.');
-    }
-  }
-}
-
-async function run({github, getOctokit, context, core, options, wait = sleep, now = Date.now}) {
+async function run({github, getOctokit, context, core, options, wait = sleep}) {
   // 1. Resolve the event to an eligible open PR and pin its head SHA.
-  const pr = await resolvePull(github, context, options, wait, now);
+  const pr = await resolvePull(github, context, options);
   if (!pr) return 'skipped';
-  const writes = createPullWriter(pr);
 
-  let project;
-  try {
-    // 2. Validate the settings and honor the cooldown for checkbox edits.
-    project = parseProject(options.projectUrl);
-    validateCheckOptions(pr);
-    const comment = await pr.getComment();
-    if (pr.commentId && !comment) return 'skipped';
-    const cooldown = await handleCooldown(pr, writes, project, comment, now);
-    if (cooldown) return cooldown;
+  // 2. Validate check settings and load any existing reminder comment.
+  const project = parseProject(options.projectUrl);
+  ensure(/^(true|false)$/i.test(pr.suggestVersion), 'Invalid suggest-version.');
+  const comment = await stickyComment(github, pr.repo, pr.number);
 
-    // 3. Find closing issues, then read their Roadmaps only if needed.
-    const issues = await findClosingIssues(pr, comment, wait);
-    const roadmaps = await queryRoadmaps(getOctokit, options, project, issues, wait, now);
-    const missing = [...roadmaps.values()].some(value => !value);
-    const result = {issues, roadmaps, missing};
+  // 3. Find closing issues, then read their Roadmaps only if needed.
+  const issues = await findClosingIssues(pr, comment, wait);
+  const roadmaps = await queryRoadmaps(getOctokit, options, project, issues);
+  const missing = [...roadmaps.values()].some(value => !value);
+  const result = {issues, roadmaps, missing};
 
-    // 4. Sync the sticky comment so a failure status can link to it.
-    const synced = await syncStickyComment(pr, writes, project, comment, result);
-    if (synced.skipped) return 'skipped';
-
-    // 5. Publish the result only if the PR is still open at the same SHA.
-    return await publishResult(pr, writes, synced.comment, result);
-  } catch (error) {
-    // Report the failure and undo a checked box without masking the original error.
-    await recoverFromError(pr, writes, project, core);
-    throw error;
+  // 4. Sync the sticky comment and fail the job if any Roadmap is missing.
+  const synced = await syncStickyComment(pr, comment, result);
+  if (synced.skipped) return 'skipped';
+  if (missing) {
+    core.setFailed('One or more linked closing issues need a Roadmap.');
+    return 'missing';
   }
+  return issues.size ? 'passed' : 'no_issues';
 }
 
 async function check(args) {

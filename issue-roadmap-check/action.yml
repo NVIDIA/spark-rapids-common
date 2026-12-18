@@ -16,7 +16,7 @@ name: Issue Roadmap check
 description: Check the Roadmap of every issue a pull request will close
 inputs:
   github-token:
-    description: Repository token for PR and issue reads, comments and commit statuses
+    description: Repository token for PR and issue reads and PR comments
     required: true
   project-token:
     description: Read-only token for the project and linked issues
@@ -25,16 +25,8 @@ inputs:
     description: GitHub organization or user project URL
     required: false
     default: 'https://github.com/orgs/NVIDIA/projects/4'
-  status-context:
-    description: Commit status context on the PR head
-    required: false
-    default: 'issue-roadmap-check'
-  cooldown-seconds:
-    description: Checkbox cooldown in seconds (zero disables it)
-    required: false
-    default: '3'
   suggest-version:
-    description: Show a reference version from the target branch when available
+    description: Show the target branch version when available
     required: false
     default: 'true'
   pr-number:
@@ -43,7 +35,7 @@ inputs:
     default: ''
 outputs:
   result:
-    description: Check outcome (passed, missing, no_issues, skipped, cooldown or error)
+    description: Check outcome (passed, missing, no_issues, skipped or error)
     value: ${{ steps.check.outputs.result }}
 runs:
   using: composite
@@ -55,15 +47,13 @@ runs:
         ROADMAP_ACTION_PATH: ${{ github.action_path }}
         PROJECT_TOKEN: ${{ inputs.project-token }}
         PROJECT_URL: ${{ inputs.project-url }}
-        STATUS_CONTEXT: ${{ inputs.status-context }}
-        COOLDOWN_SECONDS: ${{ inputs.cooldown-seconds }}
         SUGGEST_VERSION: ${{ inputs.suggest-version }}
         PR_NUMBER: ${{ inputs.pr-number }}
       with:
         github-token: ${{ inputs.github-token }}
         debug: false
-        # A timed-out write may already have succeeded.
-        retries: 0
+        retries: 3
+        retry-exempt-status-codes: 400,401,403,404,409,422
         result-encoding: string
         script: |
           const {check, optionsFromEnv} = require(
