@@ -194,6 +194,47 @@ async function verifyWorkflowAdvance(api, workflow, previousSha, candidateSha, e
   return candidateSha;
 }
 
+const pendingParentStatuses = ['queued', 'requested', 'pending', 'waiting'];
+const maxParentJobPages = 10;
+
+function activeParentJob(job, expectedId, expectedAttempt, expectedHeadSha) {
+  return Boolean(
+    job && typeof job === 'object' &&
+    Number.isSafeInteger(job.id) && job.id > 0 &&
+    job.run_id === expectedId &&
+    job.run_attempt === expectedAttempt &&
+    job.head_sha === expectedHeadSha &&
+    job.status === 'in_progress' &&
+    Object.hasOwn(job, 'conclusion') && job.conclusion === null
+  );
+}
+
+async function parentHasActiveJob(api, expectedId, expectedAttempt, headSha, deadline) {
+  if (typeof headSha !== 'string' || !/^[a-f0-9]{40}$/.test(headSha)) {
+    return {active: false, detail: `parent head_sha=${String(headSha ?? null)}`};
+  }
+  let seen = 0;
+  let totalCount = 0;
+  for (let page = 1; page <= maxParentJobPages; page++) {
+    const path = `/actions/runs/${expectedId}/attempts/${expectedAttempt}/jobs?per_page=100` +
+      (page === 1 ? '' : `&page=${page}`);
+    const data = await api(path, 'GET', undefined, deadline);
+    if (!Array.isArray(data?.jobs) || !Number.isInteger(data?.total_count) ||
+        data.total_count < data.jobs.length) {
+      throw new Error(`Parent ${expectedId}: invalid attempt ${expectedAttempt} jobs payload`);
+    }
+    totalCount = data.total_count;
+    for (const job of data.jobs) {
+      if (activeParentJob(job, expectedId, expectedAttempt, headSha)) {
+        return {active: true, jobId: job.id};
+      }
+    }
+    seen += data.jobs.length;
+    if (!data.jobs.length || seen >= totalCount) break;
+  }
+  return {active: false, detail: `no in_progress job in ${seen}/${totalCount} attempt jobs`};
+}
+
 async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadline = Infinity) {
   if (!/^\d+$/.test(String(id)) || !/^\d+$/.test(String(attempt))) {
     throw new Error('Invalid parent run identity');
@@ -204,10 +245,10 @@ async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadli
   let lastObservation = 'no response';
   let waited = false;
   while (true) {
+    const pollDeadline = Math.min(startupDeadline || Infinity, requestDeadline);
     let parent;
     try {
-      parent = await api(`/actions/runs/${id}`, 'GET', undefined,
-        Math.min(startupDeadline || Infinity, requestDeadline));
+      parent = await api(`/actions/runs/${id}`, 'GET', undefined, pollDeadline);
     } catch (error) {
       if (error.status !== 404 && error.code !== 'API_DEADLINE') throw error;
       if (!startupDeadline || error.code === 'API_DEADLINE') {
@@ -233,14 +274,41 @@ async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadli
         }
         return;
       }
-      // Grace applies only before confirmation, never to identity drift or a terminal result.
-      if (!startupDeadline || !sameIdentity || actual.conclusion !== null ||
-          !['queued', 'requested', 'pending', 'waiting'].includes(actual.status)) {
+      // Terminal states, identity drift, missing conclusion and unknown statuses fail immediately.
+      if (!sameIdentity || actual.conclusion !== null || !pendingParentStatuses.includes(actual.status)) {
+        throw new Error('Parent run is no longer active at the expected attempt; ' +
+          `expected ${JSON.stringify(expected)}; actual ${lastObservation}`);
+      }
+      // GitHub can report a queued/pending run status while a sibling job is already running;
+      // a live job on the exact parent attempt and head SHA proves this attempt is active.
+      let jobCheck;
+      try {
+        jobCheck = await parentHasActiveJob(api, expected.id, expected.run_attempt, parent.head_sha, pollDeadline);
+      } catch (error) {
+        if (error.status !== 404 && error.code !== 'API_DEADLINE') throw error;
+        if (!startupDeadline || error.code === 'API_DEADLINE') {
+          throw new Error(`Parent ${id}: active check failed ` +
+            `(${Math.round((Date.now() - startedAt) / 1000)}s/${budget / 1000}s); ` +
+            `expected ${JSON.stringify(expected)}; last observation: ${lastObservation}; ${error.message}`,
+            {cause: error});
+        }
+        lastObservation = `${lastObservation}; ${error.message}`;
+      }
+      if (jobCheck?.active) {
+        if (waited || startupDeadline > 0) {
+          console.log(`Parent ${id}: active via attempt ${expected.run_attempt} job ${jobCheck.jobId} ` +
+            `after ${Math.round((Date.now() - startedAt) / 1000)}s; actual ${lastObservation}`);
+        }
+        return;
+      }
+      if (jobCheck) lastObservation = `${lastObservation}; ${jobCheck.detail}`;
+      // Grace applies only before confirmation, never to confirmed parent checks.
+      if (!startupDeadline) {
         throw new Error('Parent run is no longer active at the expected attempt; ' +
           `expected ${JSON.stringify(expected)}; actual ${lastObservation}`);
       }
     }
-    const remaining = startupDeadline - Date.now();
+    const remaining = pollDeadline - Date.now();
     const progress = `Parent ${id}: startup visibility ` +
       `${Math.round((Date.now() - startedAt) / 1000)}s/${budget / 1000}s; ` +
       `expected ${JSON.stringify(expected)}; last observation: ${lastObservation}`;
@@ -346,7 +414,8 @@ async function cancel(api, id, queuedWorker = null, requestDeadline = Infinity) 
   const startedAt = Date.now();
   const deadline = Math.min(startedAt + 120000, requestDeadline);
   const run = await api(`/actions/runs/${id}`, 'GET', undefined, deadline);
-  if (queuedWorker && run.conclusion !== null && run.conclusion !== 'cancelled') {
+  if (queuedWorker && !((run.status === 'queued' && run.conclusion === null) ||
+      (run.status === 'completed' && (run.conclusion === null || run.conclusion === 'cancelled')))) {
     throw new Error(`Queue cancellation observed a non-cancelled or invalid result; no fallback; ` +
       `child ${id}; run ${run.status}/${String(run.conclusion)}`);
   }
@@ -381,8 +450,8 @@ async function cancel(api, id, queuedWorker = null, requestDeadline = Infinity) 
       if (execution) {
         throw new Error(`Queue cancellation raced execution; no fallback; ${progress}`);
       }
-      if ((run.conclusion && run.conclusion !== 'cancelled') ||
-          (job.conclusion && job.conclusion !== 'cancelled')) {
+      if ((run.conclusion !== null && run.conclusion !== 'cancelled') ||
+          (job.conclusion !== null && job.conclusion !== 'cancelled')) {
         throw new Error(`Queue cancellation ended with a non-cancelled result; no fallback; ${progress}`);
       }
       if (run.status === 'completed' && run.conclusion === 'cancelled' &&

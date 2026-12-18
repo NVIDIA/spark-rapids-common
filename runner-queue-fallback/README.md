@@ -294,11 +294,19 @@ and policies are unaffected.
   does not change approval, the startup guard, workflow-definition checks or cleanup.
 - Before its first dispatch, the coordinator allows up to two minutes for a parent
   initially reported as `queued`, `requested`, `pending`, `waiting`, or HTTP 404 to
-  become `in_progress`, polling every five seconds. The worker guard uses the same initial check
-  before allowing workload code. Run ID and attempt must match; terminal or unknown
-  states fail immediately. After confirmation, the coordinator never renews this
-  grace. Requests and API retries share the startup deadline; logs show expected
-  and observed fields. Expiry blocks dispatch or workload execution.
+  become active, polling every five seconds. Because GitHub Actions can report a
+  workflow run as `queued`, `requested`, `pending`, or `waiting` while a sibling job
+  is already executing (for example, when another job waits on a concurrency lock or
+  runner), a parent in those states with `conclusion: null` is also accepted on startup
+  and subsequent polls when `/actions/runs/{id}/attempts/{attempt}/jobs` (up to 10
+  pages / 1,000 jobs) confirms at least one `in_progress` job with a positive job ID
+  and `conclusion: null` matching the exact parent run ID, attempt, and `head_sha`.
+  The worker guard uses the same check before allowing workload code. Run ID and
+  attempt must match; terminal or unknown states fail immediately without inspecting
+  jobs. When no job is `in_progress`, startup confirmation remains bounded to two
+  minutes and post-confirmation checks never renew startup grace. Requests and API
+  retries share the active deadline; logs show expected and observed fields. Expiry
+  blocks dispatch or workload execution.
 - A newly dispatched child gets a two-minute startup window for run identity and
   job metadata to become visible. The first check waits fifteen seconds, counted within
   that window; pending metadata is then checked every five seconds. Temporary child/job
@@ -329,7 +337,9 @@ and policies are unaffected.
   Outputs `run-id`, `run-url`, `runner` and `attempts` identify the last dispatch.
   All exhausted queues fail the parent check.
 - Poll once per minute while queued or executing: approximately 240 read requests/hour
-  per coordinator, plus dispatch/cleanup overhead. Each waiting round logs its number,
+  per coordinator, plus dispatch/cleanup overhead (and one conditional attempt-jobs GET
+  per page, up to 10 pages, on polls where the parent run itself reports `queued`,
+  `requested`, `pending`, or `waiting`). Each waiting round logs its number,
   child ID, observed status, elapsed time since dispatch and next polling interval;
   completion logs explicitly say polling has finished. Keep the example's single active
   coordinator initially, or explicitly bound parallel coordinators as above; tokens

@@ -24,6 +24,8 @@ const {test} = require('node:test');
 const sourceSha = 'a'.repeat(40);
 const workflowSha = 'b'.repeat(40);
 const workflowBlobSha = 'd'.repeat(40);
+const parentJobsPath = '/actions/runs/7/attempts/1/jobs';
+const activeParentJob = {id: 71, run_id: 7, run_attempt: 1, head_sha: sourceSha, status: 'in_progress', conclusion: null};
 const gpuRunners = [
   {group: 'nv-gpu-amd64-rtxpro6000-1gpu', labels: 'linux-amd64-gpu-rtxpro6000-latest-1'},
   {group: 'nv-gpu-amd64-h100-1gpu', labels: 'linux-amd64-gpu-h100-latest-1'},
@@ -74,7 +76,7 @@ function fixture(t, runners = gpuRunners) {
   const f = {
     now: Date.parse('2026-01-01T00:00:00Z'),
     runs: [], requests: [], events: [], errors: [], logs: [], sleeps: [], unexpected: [],
-    parent: {id: 7, status: 'in_progress', run_attempt: 1, conclusion: null}, source: sourceSha,
+    parent: {id: 7, status: 'in_progress', run_attempt: 1, conclusion: null, head_sha: sourceSha}, parentJobs: [], source: sourceSha,
     workflowSha, workflowBlobs: {}, dispatchHeadSha: null, compare: null,
     onDispatch() {},
     onCancel(run) { f.finish(run, 'cancelled'); },
@@ -153,6 +155,11 @@ function fixture(t, runners = gpuRunners) {
       return json({sha: f.source});
     }
     if (options.method === 'GET' && route === '/actions/runs/7') return json(f.parent);
+    if (options.method === 'GET' && route === `/actions/runs/7/attempts/${f.parent.run_attempt}/jobs`) {
+      if (typeof f.parentJobs === 'function') return f.parentJobs(parsed);
+      const offset = (Number(parsed.searchParams.get('page') ?? 1) - 1) * 100;
+      return json({total_count: f.parentJobs.length, jobs: f.parentJobs.slice(offset, offset + 100)});
+    }
     if (options.method === 'POST' && route === '/actions/workflows/runner-worker.yml/dispatches') {
       // Catch duplicate/overlapping dispatch even if a scenario otherwise ends successfully.
       if (f.runs.some(run => run.status !== 'completed')) {
@@ -202,6 +209,7 @@ test('primary success forwards immutable inputs and reports the selected run', {
   f.onDispatch = run => f.finish(run, 'success');
   assert.equal(await f.run(), 0);
   assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+  assert.ok(!f.requests.some(request => request.route === parentJobsPath));
   assert.equal(f.runs[0].payload.ref, 'main');
   assert.equal(f.runs[0].payload.inputs['source-sha'], sourceSha);
   assert.equal(f.runs[0].payload.inputs['parent-run-id'], '7');
@@ -533,12 +541,16 @@ test('completion observation changes do not renew the deadline', {timeout: 5000}
   assert.match(f.errors[0], /confirmation timed out/);
 });
 
-for (const route of ['/actions/runs/7', '/commits/refs%2Fpull%2F1%2Fmerge',
+for (const route of ['/actions/runs/7', parentJobsPath, '/commits/refs%2Fpull%2F1%2Fmerge',
   '/actions/runs/100', '/actions/runs/100/attempts/1/jobs']) {
   for (const delay of ['retry-after', 'late response']) {
     test(`completion deadline covers ${delay} from ${route}`, {timeout: 5000}, async t => {
       const f = fixture(t);
       process.env['INPUT_EXECUTION-TIMEOUT-MINUTES'] = '5';
+      if (route === parentJobsPath) {
+        f.parent.status = 'queued';
+        f.parentJobs = [activeParentJob];
+      }
       const start = f.now + 15000;
       f.onDispatch = run => { f.finish(run, 'success'); run.job.conclusion = null; };
       let delayed = 0;
@@ -547,6 +559,7 @@ for (const route of ['/actions/runs/7', '/commits/refs%2Fpull%2F1%2Fmerge',
         delayed++;
         if (delay === 'retry-after') return new Response('{}', {status: 429, headers: {'retry-after': '60'}});
         f.now += 6000;
+        if (route === parentJobsPath) return Response.json({total_count: 1, jobs: f.parentJobs});
         return Response.json(route.endsWith('/jobs') ? {total_count: 1, jobs: [f.runs[0].job]} :
           route.includes('/commits/') ? {sha: f.source} : route === '/actions/runs/7' ? f.parent : f.runs[0]);
       };
@@ -574,6 +587,20 @@ for (const status of [403, 404, 503]) {
 
 for (const entry of ['../index', '../guard/index']) {
   const caller = entry === '../index' ? 'coordinator' : 'worker guard';
+  for (const status of ['queued', 'requested', 'pending', 'waiting']) {
+    test(`${caller} accepts parent ${status} with a running job in this attempt`, {timeout: 5000}, async t => {
+      const f = fixture(t);
+      if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
+      f.parent.status = status;
+      f.parentJobs = [{...activeParentJob, id: 70, status}, activeParentJob];
+      f.onDispatch = run => f.finish(run, 'success');
+      assert.equal(await f.run(entry), 0);
+      assert.deepEqual(f.sleeps, entry === '../index' ? [15000] : []);
+      assert.equal(f.requests.filter(r => r.route === parentJobsPath).length, entry === '../index' ? 3 : 1);
+      assert.equal(f.runs.length, entry === '../index' ? 1 : 0);
+    });
+  }
+
   for (const status of ['queued', 'requested', 'pending', 'waiting', 'HTTP 404']) {
     test(`${caller} waits for initial parent ${status}`, {timeout: 5000}, async t => {
       const f = fixture(t);
@@ -634,16 +661,19 @@ for (const entry of ['../index', '../guard/index']) {
     ['missing conclusion', {conclusion: undefined}],
     ['waiting on another attempt', {status: 'waiting', run_attempt: 2}],
     ['waiting without a conclusion field', {status: 'waiting', conclusion: undefined}],
+    ['pending cancellation', {status: 'pending', conclusion: 'cancelled'}],
     ['unknown status', {status: 'unknown'}],
   ]) {
     test(`${caller} immediately rejects ${name} parent`, {timeout: 5000}, async t => {
       const f = fixture(t);
       if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
       Object.assign(f.parent, fields);
+      f.parentJobs = [activeParentJob];
       assert.equal(await f.run(entry), 1);
       assert.deepEqual(f.sleeps, []);
       assert.equal(f.runs.length, 0);
       assert.equal(f.requests.filter(request => request.route === '/actions/runs/7').length, 1);
+      assert.ok(!f.requests.some(request => request.route.endsWith('/jobs')));
       assert.match(f.errors.join('\n'), /Parent run is no longer active.*expected .*actual/);
       for (const [field, value] of Object.entries(fields)) {
         const observed = field === 'conclusion' && value === undefined ? '<missing>' : value ?? null;
@@ -676,16 +706,124 @@ for (const entry of ['../index', '../guard/index']) {
   });
 }
 
-for (const status of ['queued', 'requested', 'pending', 'waiting', 'HTTP 404']) {
+test('parent proof uses the current rerun and stops on the first matching page', async t => {
+  const f = fixture(t);
+  process.env.GITHUB_RUN_ATTEMPT = '3';
+  Object.assign(f.parent, {status: 'queued', run_attempt: 3});
+  f.parentJobs = Array.from({length: 201}, (_, id) =>
+    ({...activeParentJob, id, run_attempt: 3, status: id === 100 ? 'in_progress' : 'queued'}));
+  f.onDispatch = run => {
+    f.parent.status = 'in_progress';
+    f.finish(run, 'success');
+  };
+  assert.equal(await f.run(), 0);
+  const reads = f.requests.filter(r => r.route.startsWith('/actions/runs/7/attempts/'));
+  assert.deepEqual(reads.map(r => [r.route, r.url.searchParams.get('per_page'), r.url.searchParams.get('page')]), [
+    ['/actions/runs/7/attempts/3/jobs', '100', null], ['/actions/runs/7/attempts/3/jobs', '100', '2'],
+  ]);
+  assert.equal(f.runs[0].payload.inputs['parent-run-attempt'], '3');
+});
+
+test('guard recovers from parent jobs 404 and empty pages on the last usable startup poll', async t => {
+  const f = fixture(t);
+  process.env.GITHUB_RUN_ID = '100';
+  f.parent.status = 'pending';
+  const start = f.now;
+  let reads = 0;
+  f.beforeRequest = ({route}) => {
+    f.now += 100;
+    if (route !== parentJobsPath) return;
+    if (++reads === 1) return new Response('', {status: 404});
+    if (reads === 24) f.parentJobs = [activeParentJob];
+  };
+  assert.equal(await f.run('../guard/index'), 0);
+  assert.equal(reads, 24);
+  assert.equal(f.now - start, 119900);
+  assert.equal(f.requests.filter(r => r.route.startsWith('/commits/')).length, 1);
+  assert.match(f.logs.join('\n'), /attempts\/1\/jobs.*HTTP 404/);
+});
+
+test('no other attempt, malformed or inactive parent job can authorize dispatch', async t => {
+  const f = fixture(t);
+  f.parent.status = 'waiting';
+  f.parentJobs = [
+    {run_id: 8}, {run_attempt: 2}, {run_attempt: undefined}, {run_id: '7'},
+    {conclusion: undefined}, {conclusion: 'cancelled'}, {status: 'unknown'},
+    {status: 'queued'}, {status: 'completed', conclusion: 'success'},
+  ].map(fields => ({...activeParentJob, ...fields}));
+  const start = f.now;
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - start, 120000);
+  assert.equal(f.runs.length, 0);
+  assert.match(f.errors[0], /"status":"waiting".*no in_progress job.*confirmation timed out/);
+});
+
+for (const [reason, fault, expected] of [
+  ['HTTP 403', new Response(null, {status: 403}), /HTTP 403/],
+  ['missing jobs', Response.json({total_count: 1, jobs: null}), /invalid.*jobs/i],
+  ['missing count', Response.json({jobs: [activeParentJob]}), /invalid.*jobs/i],
+]) {
+  test(`parent jobs error (${reason}) stops startup immediately`, async t => {
+    const f = fixture(t);
+    f.parent.status = 'requested';
+    f.beforeRequest = ({route}) => route === parentJobsPath ? fault : undefined;
+    assert.equal(await f.run(), 1);
+    assert.deepEqual(f.sleeps, []);
+    assert.equal(f.runs.length, 0);
+    assert.match(f.errors[0], expected);
+  });
+}
+
+test('later parent jobs pages cannot extend the startup deadline', async t => {
+  const f = fixture(t);
+  f.parent.status = 'pending';
+  f.parentJobs = Array.from({length: 101}, (_, id) =>
+    ({...activeParentJob, id, status: id === 100 ? 'in_progress' : 'waiting'}));
+  const start = f.now;
+  f.beforeRequest = ({route, url}) => {
+    if (route !== parentJobsPath) return;
+    if (f.now - start < 115000) return new Response('', {status: 404});
+    if (url.searchParams.get('page') === '2') f.now += 6000;
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - start, 121000);
+  assert.equal(f.runs.length, 0);
+  assert.match(f.errors[0], /attempts\/1\/jobs.*page=2.*request deadline exhausted/);
+});
+
+for (const status of ['queued', 'requested', 'pending', 'waiting']) {
+  test(`confirmed parent returns to ${status} while the allocated worker runs`, async t => {
+    const f = fixture(t);
+    process.env['INPUT_EXECUTION-TIMEOUT-MINUTES'] = '5';
+    f.onDispatch = run => { run.status = run.job.status = 'in_progress'; };
+    f.onSleep = ms => {
+      if (ms !== 60000) return;
+      if (f.parent.status === status) f.finish(f.runs[0], 'success');
+      f.parent.status = status;
+      f.parentJobs = [activeParentJob];
+    };
+    assert.equal(await f.run(), 0);
+    assert.deepEqual(f.sleeps, [15000, 60000, 60000]);
+    assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+  });
+}
+
+for (const status of ['queued', 'requested', 'pending', 'waiting', 'HTTP 404', 'jobs 404']) {
   test(`confirmed parent ${status} stops without renewed startup grace`, {timeout: 5000}, async t => {
     const f = fixture(t);
-    f.beforeRequest = request => {
-      if (request.route !== '/actions/runs/7' || !f.runs.length) return;
-      return status === 'HTTP 404' ? new Response('', {status: 404}) :
-        Response.json({...f.parent, status});
+    f.onDispatch = run => { run.status = run.job.status = 'in_progress'; };
+    f.onSleep = ms => {
+      if (ms !== 60000) return;
+      f.parent.status = status.endsWith('404') ? 'waiting' : status;
+      f.parentJobs = [{...activeParentJob, status: 'completed', conclusion: 'success'}];
+      f.beforeRequest = ({route}) => {
+        if ((status === 'HTTP 404' && route === '/actions/runs/7') ||
+            (status === 'jobs 404' && route === parentJobsPath)) return new Response('', {status: 404});
+      };
     };
     assert.equal(await f.run(), 1);
-    assert.deepEqual(f.sleeps, [15000]);
+    assert.deepEqual(f.sleeps, [15000, 60000]);
+    assert.match(f.errors[0], status.endsWith('404') ? /HTTP 404/ : /no in_progress job/);
     assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
     assert.ok(f.logs.every(line => !line.includes('startup visibility')));
     assert.equal(f.state(), null);
@@ -727,6 +865,394 @@ for (const delay of ['retry-after', 'late response']) {
     assert.match(f.errors.join('\n'), /Parent 7: active check failed.*expected.*last observation/);
     assert.match(f.errors.join('\n'), /GitHub GET .*\/actions\/runs\/7: request deadline exhausted/);
     assert.ok(f.sleeps.every(wait => wait === 5000));
+  });
+}
+
+for (const entry of ['../index', '../guard/index']) {
+  const caller = entry === '../index' ? 'coordinator' : 'worker guard';
+  test(`${caller} corroborates pending parent against parent head_sha distinct from source-sha`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
+    const parentHeadSha = 'e'.repeat(40);
+    f.parent.status = 'pending';
+    f.parent.head_sha = parentHeadSha;
+    f.parentJobs = [
+      {...activeParentJob, id: 701, status: 'completed', conclusion: 'success', head_sha: parentHeadSha},
+      {...activeParentJob, id: 702, status: 'pending', conclusion: null, head_sha: parentHeadSha},
+      {...activeParentJob, id: 703, status: 'in_progress', conclusion: null, head_sha: parentHeadSha},
+    ];
+    f.onDispatch = run => f.finish(run, 'success');
+    assert.equal(await f.run(entry), 0);
+    assert.deepEqual(f.sleeps, entry === '../index' ? [15000] : []);
+    assert.equal(f.runs.length, entry === '../index' ? 1 : 0);
+    assert.ok(f.logs.some(line => line.includes('Parent 7: active via attempt 1 job 703 after 0s')));
+    assert.equal(f.errors.length, 0);
+  });
+
+  for (const [name, setup] of [
+    ['wrong head_sha', f => { f.parentJobs = [{...activeParentJob, head_sha: 'f'.repeat(40)}]; }],
+    ['missing parent head_sha', f => { delete f.parent.head_sha; f.parentJobs = [activeParentJob]; }],
+    ['completed skipped job', f => { f.parentJobs = [{...activeParentJob, status: 'completed', conclusion: 'skipped'}]; }],
+    ['missing job id', f => { const job = {...activeParentJob}; delete job.id; f.parentJobs = [job]; }],
+    ['zero job id', f => { f.parentJobs = [{...activeParentJob, id: 0}]; }],
+    ['negative job id', f => { f.parentJobs = [{...activeParentJob, id: -7}]; }],
+    ['string job id', f => { f.parentJobs = [{...activeParentJob, id: '701'}]; }],
+  ]) {
+    test(`${caller} rejects pending parent corroboration with ${name}`, {timeout: 5000}, async t => {
+      const f = fixture(t);
+      if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
+      f.parent.status = 'pending';
+      setup(f);
+      assert.equal(await f.run(entry), 1);
+      assert.equal(f.runs.length, 0);
+      assert.match(f.errors.join('\n'), /confirmation timed out; no dispatch or workload allowed/);
+    });
+  }
+
+  test(`${caller} rejects impossible parent jobs total_count smaller than page length`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    if (entry === '../guard/index') process.env.GITHUB_RUN_ID = '100';
+    f.parent.status = 'pending';
+    f.parentJobs = () => Response.json({total_count: 0, jobs: [activeParentJob]});
+    assert.equal(await f.run(entry), 1);
+    assert.equal(f.runs.length, 0);
+    assert.match(f.errors.join('\n'), /invalid attempt 1 jobs payload/);
+  });
+}
+
+for (const status of ['queued', 'requested', 'pending', 'waiting']) {
+  test(`confirmed parent ${status} stays active across polling, fallback and completion when a job is in_progress`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.parentJobs = [activeParentJob];
+    let polls = 0;
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/7' && f.runs.length) {
+        polls++;
+        return Response.json({...f.parent, status});
+      }
+    };
+    f.onDispatch = run => {
+      if (f.runs.length === 2) {
+        f.finish(run, 'success');
+        run.job.conclusion = null;
+      }
+    };
+    f.onSleep = milliseconds => {
+      if (milliseconds === 5000 && f.runs.length === 2) {
+        f.runs[1].job.conclusion = 'success';
+      }
+    };
+    assert.equal(await f.run(), 0);
+    assert.ok(polls >= 3, 'exercised pending parent across steady-state poll, fallback and completion');
+    assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled',
+      'dispatch:101', 'completed:101:success']);
+    assert.ok(f.logs.every(line => !line.includes('startup visibility')));
+    assert.equal(f.errors.length, 0);
+  });
+}
+
+for (const delay of ['retry-after', 'late response']) {
+  test(`parent startup deadline includes parent jobs ${delay}`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    const started = f.now;
+    let delayedReads = 0;
+    f.parent.status = 'pending';
+    f.parentJobs = () => {
+      if (f.now - started < 115000) return Response.json({total_count: 0, jobs: []});
+      delayedReads++;
+      if (delay === 'retry-after') {
+        return new Response('', {status: 429, headers: {'retry-after': '60'}});
+      }
+      f.now += 6000;
+      return Response.json({total_count: 1, jobs: [activeParentJob]});
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.now - started, delay === 'retry-after' ? 115000 : 121000);
+    assert.equal(delayedReads, 1);
+    assert.equal(f.runs.length, 0);
+    assert.match(f.errors.join('\n'), /Parent 7: active check failed.*request deadline exhausted/);
+  });
+}
+
+test('parentActive sleep respects tighter requestDeadline than startupDeadline', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  const lib = require('../lib');
+  f.parent.status = 'pending';
+  f.parentJobs = [];
+  const started = f.now;
+  const api = lib.client('test-token', 'org/repo');
+  await assert.rejects(
+    lib.parentActive(api, '7', '1', started + 120000, started + 12000),
+    /confirmation timed out; no dispatch or workload allowed/,
+  );
+  assert.equal(f.now - started, 12000);
+  assert.deepEqual(f.sleeps, [5000, 5000, 2000]);
+});
+
+test('child startup bounds parent job retry delays to the 120s metadata deadline', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  let dispatchedAt;
+  let parentJobRetries = 0;
+  f.onDispatch = () => {
+    dispatchedAt = f.now;
+    f.parent.status = 'pending';
+  };
+  f.parentJobs = () => {
+    parentJobRetries++;
+    return new Response('', {status: 429, headers: {'retry-after': '60'}});
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(parentJobRetries, 2);
+  assert.equal(f.now - dispatchedAt, 75000);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].conclusion, 'cancelled');
+  assert.match(f.errors.join('\n'), /Parent 7: active check failed.*request deadline exhausted/);
+  assert.doesNotMatch(f.errors.join('\n'), /Worker metadata did not become valid/);
+});
+
+test('child startup bounds pinned-after-start source check retry delays to the 120s metadata deadline', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  process.env['INPUT_SOURCE-POLICY'] = 'pinned-after-start';
+  let dispatchedAt;
+  let commitRetries = 0;
+  let childReadBeforeSourceRetry = false;
+  f.onDispatch = run => {
+    dispatchedAt = f.now;
+    run.display_title = 'not-visible-yet';
+  };
+  f.beforeRequest = request => {
+    if (dispatchedAt !== undefined && request.route === '/commits/refs%2Fpull%2F1%2Fmerge') {
+      if (commitRetries === 0) {
+        childReadBeforeSourceRetry = f.requests.some(
+          seen => seen.at >= dispatchedAt && seen.route === '/actions/runs/100');
+      }
+      commitRetries++;
+      return new Response('', {status: 429, headers: {'retry-after': '60'}});
+    }
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(childReadBeforeSourceRetry, true);
+  assert.equal(commitRetries, 2);
+  assert.equal(f.now - dispatchedAt, 75000);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].conclusion, 'cancelled');
+  assert.match(f.errors.join('\n'), /request deadline exhausted/);
+});
+
+for (const [label, mutate] of [
+  ['queued worker with failure conclusion', run => { run.job.conclusion = 'failure'; }],
+  ['queued worker with missing conclusion', run => { delete run.job.conclusion; }],
+  ['queued run with cancelled conclusion', run => { run.conclusion = 'cancelled'; }],
+  ['queued worker with failure conclusion and runner_id', run => {
+    run.job.runner_id = 123;
+    run.job.runner_name = 'runner-1';
+    run.job.conclusion = 'failure';
+  }],
+]) {
+  test(`queued child rejects ${label} without fallback`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.onDispatch = run => mutate(run);
+    f.onSleep = milliseconds => {
+      if (milliseconds === 60000 && f.runs[0]) f.finish(f.runs[0], 'success');
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.match(f.errors.join('\n'), /non-completed state has unexpected conclusion.*no fallback/);
+  });
+}
+
+for (const [label, mutate] of [
+  ['pre-cancel queued worker with failure conclusion', run => { run.job.conclusion = 'failure'; }],
+  ['pre-cancel queued run with missing conclusion', run => { delete run.conclusion; }],
+  ['pre-cancel queued worker with failure conclusion and runner_id', run => {
+    run.job.runner_id = 123;
+    run.job.runner_name = 'runner-1';
+    run.job.conclusion = 'failure';
+  }],
+]) {
+  test(`pre-cancel snapshot rejects ${label} without fallback`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    let snapshots = 0;
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/100' && f.runs.length === 1 && ++snapshots === 3) {
+        mutate(f.runs[0]);
+      }
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.match(f.errors.join('\n'), /non-completed state has unexpected conclusion.*no fallback/);
+  });
+}
+
+for (const runStatus of ['pending', 'waiting', 'requested', 'unknown', null]) {
+  test(`child run status ${String(runStatus)} with queued job fails closed without fallback on poll`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.onDispatch = run => { run.status = runStatus; };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.equal(f.runs[0].conclusion, 'cancelled');
+    assert.match(f.errors.join('\n'), new RegExp(`Child state ${String(runStatus)}/queued is not a runner queue; no fallback`));
+  });
+
+  test(`child run status ${String(runStatus)} with queued job fails closed without fallback on pre-cancel snapshot`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    let snapshots = 0;
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/100' && request.method === 'GET' && ++snapshots === 3) {
+        f.runs[0].status = runStatus;
+      }
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.equal(f.runs[0].conclusion, 'cancelled');
+    assert.match(f.errors.join('\n'), /Child left the runner queue; no fallback/);
+  });
+
+  test(`child run status ${String(runStatus)} on cancel fresh GET fails closed without fallback`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    let runReads = 0;
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/100' && request.method === 'GET' && ++runReads === 4) {
+        return Response.json({...f.runs[0], status: runStatus, conclusion: null});
+      }
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.equal(f.runs[0].conclusion, 'cancelled');
+    assert.match(f.errors.join('\n'), /Queue cancellation observed a non-cancelled or invalid result; no fallback/);
+  });
+}
+
+for (const transientStatus of ['in_progress', 'pending']) {
+  test(`transient child run ${transientStatus}/null with queued job reconciles without cancelling or falling back`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.onDispatch = run => { run.status = transientStatus; };
+    f.onSleep = milliseconds => {
+      if (milliseconds === 5000 && f.runs[0]) f.finish(f.runs[0], 'success');
+    };
+    assert.equal(await f.run(), 0);
+    assert.equal(f.runs.length, 1);
+    assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+    assert.ok(f.logs.some(line => line.includes(`run ${transientStatus}; worker queued; waiting for run/job status to align`)));
+    assert.equal(f.errors.length, 0);
+  });
+}
+
+test('pre-cancel snapshot seeing run in_progress/null with queued job reconciles instead of cancelling', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  let snapshots = 0;
+  f.beforeRequest = request => {
+    if (request.route === '/actions/runs/100' && request.method === 'GET' && ++snapshots === 3) {
+      f.runs[0].status = 'in_progress';
+    }
+  };
+  f.onSleep = milliseconds => {
+    if (milliseconds === 5000 && snapshots >= 3) f.finish(f.runs[0], 'success');
+  };
+  assert.equal(await f.run(), 0);
+  assert.equal(f.runs.length, 1);
+  assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+  assert.equal(f.errors.length, 0);
+});
+
+test('persistent child run in_progress/null with queued job expires after bounded 120s sync without fallback', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  let dispatchedAt;
+  f.onDispatch = run => {
+    dispatchedAt = f.now;
+    run.status = 'in_progress';
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.now - dispatchedAt, 135000);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].conclusion, 'cancelled');
+  assert.match(f.errors.join('\n'), /Child state in_progress\/queued is not a runner queue; no fallback/);
+});
+
+test('stale queued view after observing run in_progress never triggers fallback and expires at the non-renewed 120s sync deadline', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  process.env['INPUT_QUEUE-TIMEOUT-MINUTES'] = '2';
+  let dispatchedAt;
+  f.onDispatch = run => {
+    if (run.id === 100) dispatchedAt = f.now;
+  };
+  f.beforeRequest = request => {
+    if (request.route === '/actions/runs/100' && request.method === 'GET' &&
+        dispatchedAt !== undefined && f.runs[0].status !== 'completed') {
+      const elapsed = f.now - dispatchedAt;
+      f.runs[0].status = elapsed >= 75000 && elapsed < 165000 ? 'in_progress' : 'queued';
+    }
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].conclusion, 'cancelled');
+  // Sync clock started at t=75s and expired without renewal at t=195s (no fallback dispatch).
+  assert.equal(f.now - dispatchedAt, 195000);
+  assert.match(f.errors.join('\n'), /Child state queued\/queued is not a runner queue; no fallback/);
+});
+
+test('pre-cancel in_progress/queued split bounds parent job retry delays immediately to the 120s sync deadline', {timeout: 5000}, async t => {
+  const f = fixture(t);
+  let dispatchedAt;
+  let snapshots = 0;
+  let parentJobRetries = 0;
+  f.onDispatch = run => { dispatchedAt = f.now; };
+  f.beforeRequest = request => {
+    if (request.route === '/actions/runs/100' && request.method === 'GET' && ++snapshots === 3) {
+      f.runs[0].status = 'in_progress';
+      f.parent.status = 'pending';
+    }
+  };
+  f.parentJobs = () => {
+    parentJobRetries++;
+    f.now += 1000;
+    return new Response('', {status: 429, headers: {'retry-after': '60'}});
+  };
+  assert.equal(await f.run(), 1);
+  assert.equal(parentJobRetries, 2);
+  // Pre-cancel split at t=75s -> syncDeadline=195s; retry #1 lands at t=136s, retry #2 (+60s=196s) exceeds 195s.
+  assert.equal(f.now - dispatchedAt, 137000);
+  assert.equal(f.runs.length, 1);
+  assert.equal(f.runs[0].conclusion, 'cancelled');
+  assert.match(f.errors.join('\n'), /Parent 7: active check failed.*request deadline exhausted/);
+});
+
+for (const [label, mutate] of [
+  ['run in_progress/success with job in_progress/null', run => {
+    run.status = 'in_progress'; run.conclusion = 'success'; run.job.status = 'in_progress'; run.job.conclusion = null;
+  }],
+  ['run in_progress/null with job in_progress/success', run => {
+    run.status = 'in_progress'; run.conclusion = null; run.job.status = 'in_progress'; run.job.conclusion = 'success';
+  }],
+]) {
+  test(`early success conclusion (${label}) routes through bounded confirmCompletion`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.onDispatch = run => {
+      f.acquire(run);
+      mutate(run);
+    };
+    f.onSleep = milliseconds => {
+      if (milliseconds === 5000 && f.runs[0]) f.finish(f.runs[0], 'success');
+    };
+    assert.equal(await f.run(), 0);
+    assert.equal(f.runs.length, 1);
+    assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+    assert.equal(f.errors.length, 0);
+  });
+}
+
+for (const [label, badConclusion] of [['empty string', ''], ['missing', undefined]]) {
+  test(`queue cancellation rejects ${label} conclusion without fallback`, {timeout: 5000}, async t => {
+    const f = fixture(t);
+    f.onCancel = run => {
+      run.status = 'completed';
+      run.conclusion = 'cancelled';
+      run.job.status = 'completed';
+      run.job.conclusion = badConclusion;
+    };
+    assert.equal(await f.run(), 1);
+    assert.equal(f.runs.length, 1);
+    assert.match(f.errors.join('\n'), /Queue cancellation ended with a non-cancelled result; no fallback/);
   });
 }
 
