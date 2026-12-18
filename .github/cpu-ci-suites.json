@@ -22,6 +22,13 @@
       "exclude_paths": ["**/*.md"],
       "jobs": ["image-tooling"]
     },
+    "issue-roadmap-check": {
+      "enabled": true,
+      "comment": "Issue Roadmap checks with mocked GitHub APIs.",
+      "paths": ["issue-roadmap-check/"],
+      "exclude_paths": ["**/*.md"],
+      "jobs": ["issue-roadmap-check"]
+    },
     "runner-fallback": {
       "enabled": true,
       "comment": "CPU and GPU queue-controller tests with mocked APIs; no real dispatches.",

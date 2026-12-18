@@ -1,0 +1,61 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Issue Roadmap check
+description: Check the Roadmap of every issue a pull request will close
+inputs:
+  github-token:
+    description: Repository token for PR and issue reads and PR comments
+    required: true
+  project-token:
+    description: Read-only token for the project and linked issues
+    required: true
+  project-url:
+    description: GitHub organization or user project URL
+    required: false
+    default: 'https://github.com/orgs/NVIDIA/projects/4'
+  suggest-version:
+    description: Show the target branch version when available
+    required: false
+    default: 'true'
+  pr-number:
+    description: Pull request number for workflow_dispatch
+    required: false
+    default: ''
+outputs:
+  result:
+    description: Check outcome (passed, missing, no_issues, skipped or error)
+    value: ${{ steps.check.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Check linked issue Roadmaps
+      id: check
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ROADMAP_ACTION_PATH: ${{ github.action_path }}
+        PROJECT_TOKEN: ${{ inputs.project-token }}
+        PROJECT_URL: ${{ inputs.project-url }}
+        SUGGEST_VERSION: ${{ inputs.suggest-version }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        debug: false
+        retries: 3
+        retry-exempt-status-codes: 400,401,403,404,409,422
+        result-encoding: string
+        script: |
+          const {check, optionsFromEnv} = require(
+            require('node:path').join(process.env.ROADMAP_ACTION_PATH, 'index.js'));
+          return await check({github, getOctokit, context, core, options: optionsFromEnv(process.env)});
