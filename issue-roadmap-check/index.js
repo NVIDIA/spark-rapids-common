@@ -24,8 +24,13 @@ const bot = 'github-actions[bot]';
 const repositoryPattern = /^[a-zA-Z0-9-]+\/(?!\.\.?$)[a-zA-Z0-9_.-]+$/;
 const shaPattern = /^[0-9a-f]{40}$/i;
 const closingKeyword = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b[^\r\n]{0,256}?(?:#[1-9]\d*|github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*)/i;
+const closingReferencePattern =
+  /(?<![\w/-])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)(?:[ \t]{0,32}:[ \t]{0,32}|[ \t]{1,32})(?:https:\/\/github\.com\/([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)\/issues\/([1-9]\d*)\/?(?![\w/#?])|([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)?#([1-9]\d*)(?![\w]))/gi;
+const maxBodyClosingRefs = 20;
+const maxGraphqlInt = 2147483647;
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+const sameRepository = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 class CheckError extends Error {}
 
@@ -64,6 +69,14 @@ function configureRequests(client) {
   });
 }
 
+function graphqlErrors(source) {
+  return source?.errors ?? source?.response?.errors ?? source?.response?.data?.errors;
+}
+
+function isNotFoundErrors(errors) {
+  return Array.isArray(errors) && errors.length > 0 && errors.every(e => e?.type === 'NOT_FOUND');
+}
+
 function checkGraphqlErrors(errors) {
   if (!errors || (Array.isArray(errors) && !errors.length)) return;
   const messages = Array.isArray(errors) ? errors.map(e => e?.message).filter(nonempty) : [];
@@ -75,7 +88,7 @@ async function graphql(client, query, variables) {
   try {
     data = await client.graphql(query, variables);
   } catch (error) {
-    checkGraphqlErrors(error.errors ?? error.response?.errors ?? error.response?.data?.errors);
+    checkGraphqlErrors(graphqlErrors(error));
     throw error;
   }
   checkGraphqlErrors(data?.errors);
@@ -101,9 +114,10 @@ function eventNumber({eventName, payload}, options) {
   return number;
 }
 
-function connection(page, cursor, seen) {
+function connection(page, cursor, seen, {allowNullNodes = false} = {}) {
   const nodes = page?.nodes;
-  ensure(Array.isArray(nodes) && nodes.every(node => node && typeof node === 'object' && !Array.isArray(node)),
+  ensure(Array.isArray(nodes) && nodes.every(node =>
+    node === null ? allowNullNodes : typeof node === 'object' && !Array.isArray(node)),
     'Missing or invalid GraphQL nodes.');
   ensure(!cursor || nodes.length, 'An expected GraphQL page was empty.');
   ensure(typeof page.pageInfo?.hasNextPage === 'boolean', 'Invalid GraphQL pageInfo.');
@@ -114,14 +128,24 @@ function connection(page, cursor, seen) {
   return {nodes, next};
 }
 
-async function closingIssues(github, repo, number) {
+function validateIssue(issue) {
+  const name = issue?.repository?.nameWithOwner;
+  ensure(nonempty(issue?.id) && nonempty(name) && repositoryPattern.test(name) &&
+    positive(issue.number) && typeof issue.title === 'string' &&
+    issue.url === `https://github.com/${name}/issues/${issue.number}`, 'Invalid or duplicate linked issue.');
+}
+
+async function closingIssues({github, repo, number, repository}) {
   const issues = new Map();
+  const seenIds = new Set();
   const seen = new Set();
+  let defaultBranch = null;
   let cursor = null;
   do {
     const data = await graphql(github, `
       query ClosingIssues($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
+          defaultBranchRef { name }
           pullRequest(number: $number) {
             closingIssuesReferences(first: 50, after: $cursor) {
               nodes { id number title url repository { nameWithOwner } }
@@ -130,17 +154,165 @@ async function closingIssues(github, repo, number) {
           }
         }
       }`, {...repo, number, cursor});
+    const branch = data?.repository?.defaultBranchRef?.name;
+    ensure(nonempty(branch) && (!defaultBranch || defaultBranch === branch),
+      'Missing or inconsistent repository default branch.');
+    defaultBranch = branch;
     const {nodes, next} = connection(data?.repository?.pullRequest?.closingIssuesReferences, cursor, seen);
     for (const issue of nodes) {
-      const name = issue.repository?.nameWithOwner;
-      ensure(nonempty(issue.id) && !issues.has(issue.id) && nonempty(name) && repositoryPattern.test(name) &&
-        positive(issue.number) && typeof issue.title === 'string' &&
-        issue.url === `https://github.com/${name}/issues/${issue.number}`, 'Invalid or duplicate linked issue.');
-      issues.set(issue.id, issue);
+      validateIssue(issue);
+      ensure(!seenIds.has(issue.id), 'Invalid or duplicate linked issue.');
+      seenIds.add(issue.id);
+      if (sameRepository(issue.repository.nameWithOwner, repository)) issues.set(issue.id, issue);
     }
     cursor = next;
   } while (cursor);
-  return issues;
+  return {issues, defaultBranch, rawCount: seenIds.size};
+}
+
+function stripFencedCode(text) {
+  const lines = [];
+  let fence = null;
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    if (fence) {
+      if (fence.test(line)) fence = null;
+      continue;
+    }
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (match && (match[1][0] === '~' || !match[2].includes('`'))) {
+      fence = new RegExp(`^ {0,3}${match[1][0]}{${match[1].length},}[ \\t]*$`);
+      continue;
+    }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+function stripHtmlComments(text) {
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('<!--', pos);
+    if (start === -1) return out + text.slice(pos);
+    out += text.slice(pos, start) + '\n';
+    const end = text.indexOf('-->', start + 4);
+    if (end === -1) return out;
+    pos = end + 3;
+  }
+  return out;
+}
+
+function stripInlineCode(text) {
+  return text.split(/\n[ \t]*\n/).map(stripInlineCodeParagraph).join('\n\n');
+}
+
+function stripInlineCodeParagraph(text) {
+  let out = '';
+  let pos = 0;
+  const unmatched = new Set();
+  while (pos < text.length) {
+    const start = text.indexOf('`', pos);
+    if (start === -1) return out + text.slice(pos);
+    out += text.slice(pos, start);
+    let end = start;
+    while (text[end] === '`') end++;
+    const count = end - start;
+    let close = -1;
+    if (!unmatched.has(count)) {
+      for (let i = end; i < text.length; ) {
+        const next = text.indexOf('`', i);
+        if (next === -1) break;
+        let nextEnd = next;
+        while (text[nextEnd] === '`') nextEnd++;
+        if (nextEnd - next === count) { close = nextEnd; break; }
+        i = nextEnd;
+      }
+    }
+    if (close === -1) {
+      unmatched.add(count);
+      out += text.slice(start, end);
+      pos = end;
+    } else {
+      out += '\n';
+      pos = close;
+    }
+  }
+  return out;
+}
+
+function parseBodyClosingReferences(body, repository) {
+  const numbers = new Set();
+  if (typeof body !== 'string' || !body) return numbers;
+  const text = stripInlineCode(stripHtmlComments(stripFencedCode(body)));
+  for (const match of text.matchAll(closingReferencePattern)) {
+    const nameWithOwner = match[1] ?? match[3];
+    if (nameWithOwner && !sameRepository(nameWithOwner, repository)) continue;
+    const number = Number(match[2] ?? match[4]);
+    if (!positive(number) || number > maxGraphqlInt) continue;
+    numbers.add(number);
+    ensure(numbers.size <= maxBodyClosingRefs,
+      `Too many closing issue references in PR body (maximum ${maxBodyClosingRefs}).`);
+  }
+  return numbers;
+}
+
+async function resolveIssue(github, repo, number) {
+  const query = `
+    query ResolveIssue($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) {
+        issueOrPullRequest(number: $number) {
+          __typename
+          ... on Issue { id number title url repository { nameWithOwner } }
+        }
+      }
+    }`;
+  let data;
+  try {
+    data = await github.graphql(query, {...repo, number});
+  } catch (error) {
+    const errors = graphqlErrors(error);
+    if (isNotFoundErrors(errors)) return null;
+    checkGraphqlErrors(errors);
+    throw error;
+  }
+  if (isNotFoundErrors(data?.errors)) return null;
+  checkGraphqlErrors(data?.errors);
+  ensure(data?.repository && typeof data.repository === 'object' &&
+    Object.hasOwn(data.repository, 'issueOrPullRequest'), 'Invalid issue lookup response.');
+  const node = data.repository.issueOrPullRequest;
+  if (node === null || node?.__typename === 'PullRequest') return null;
+  ensure(node && typeof node === 'object' && node.__typename === 'Issue', 'Invalid issue lookup response.');
+  validateIssue(node);
+  return node;
+}
+
+async function addBodyClosingIssues({github, repo, repository, pull}, issues) {
+  const numbers = parseBodyClosingReferences(pull.body, repository);
+  if (!numbers.size) return;
+  const existing = new Set([...issues.values()].map(issue => issue.number));
+  for (const number of numbers) {
+    if (existing.has(number)) continue;
+    const issue = await resolveIssue(github, repo, number);
+    if (!issue || issues.has(issue.id)) continue;
+    // Re-check after resolution in case the issue was transferred to another repository.
+    if (!sameRepository(issue.repository.nameWithOwner, repository)) continue;
+    issues.set(issue.id, issue);
+    existing.add(issue.number);
+  }
+}
+
+function isInaccessibleProjectItem(error, data) {
+  const path = error?.path;
+  if (error?.type !== 'FORBIDDEN' || !Array.isArray(path) || path[0] !== 'nodes' ||
+      path[2] !== 'projectItems' || path[3] !== 'nodes') return false;
+
+  const inBounds = (list, index) => Array.isArray(list) && Number.isInteger(index) && index >= 0 && index < list.length;
+  if (!inBounds(data?.nodes, path[1])) return false;
+  const items = data.nodes[path[1]]?.projectItems?.nodes;
+  if (!inBounds(items, path[4])) return false;
+  const item = items[path[4]];
+  if (path.length === 5) return item === null;
+  return path.length === 6 && path[5] === 'project' && item?.project === null;
 }
 
 async function readRoadmaps(client, {owner, login, number}, ids) {
@@ -173,7 +345,22 @@ async function readRoadmaps(client, {owner, login, number}, ids) {
   let projectId;
   while (pending.length) {
     const batch = pending.pop();
-    const data = await graphql(client, query, {login, number, ids: batch.ids, cursor: batch.cursor});
+    let data;
+    let errors;
+    try {
+      const response = await client.graphql(query, {login, number, ids: batch.ids, cursor: batch.cursor});
+      data = response?.data ?? response;
+      errors = response?.errors;
+    } catch (error) {
+      // Octokit throws GraphqlResponseError even when GitHub returns partial data.
+      errors = graphqlErrors(error);
+      if (!Array.isArray(errors) || !errors.length) throw error;
+      data = error.data ?? error.response?.data?.data ?? error.response?.data;
+    }
+    if (!Array.isArray(errors) || !errors.every(error => isInaccessibleProjectItem(error, data))) {
+      checkGraphqlErrors(errors);
+    }
+
     const project = data?.[owner]?.projectV2;
     ensure(nonempty(project?.id) && (!projectId || projectId === project.id) &&
       project.field?.__typename === 'ProjectV2SingleSelectField',
@@ -185,11 +372,10 @@ async function readRoadmaps(client, {owner, login, number}, ids) {
     for (const node of data.nodes) {
       // Only the first page is batched. Each issue owns its subsequent cursors.
       const seen = batch.seen ?? new Set();
-      const {nodes, next} = connection(node.projectItems, batch.cursor, seen);
-      const item = nodes.find(item => {
-        ensure(nonempty(item.project?.id), 'Missing project ID on a project item.');
-        return item.project.id === projectId;
-      });
+      const {nodes, next} = connection(node.projectItems, batch.cursor, seen, {allowNullNodes: true});
+      ensure(nodes.every(item => item === null || item.project === null || nonempty(item.project?.id)),
+        'Missing project ID on a project item.');
+      const item = nodes.find(item => item?.project?.id === projectId);
       if (!item && next) {
         pending.push({ids: [node.id], cursor: next, seen});
       } else {
@@ -244,7 +430,7 @@ function cell(text) {
     .replace(/:\/\/|www\./gi, '\u200b$&\u200b').replace(/[\\|[\]`*_~]/g, '\\$&');
 }
 
-function renderComment(repository, issues, roadmaps, version, missing, workflow, runUrl) {
+function renderComment(issues, roadmaps, version, missing, workflow, runUrl) {
   const lines = [
     marker,
     `### ${missing ? '🔴' : '🟢'} Issue Roadmap check`,
@@ -257,9 +443,7 @@ function renderComment(repository, issues, roadmaps, version, missing, workflow,
     lines.push('| Linked Issue | Current Roadmap |' + (version ? ' Current target branch version |' : ''),
       '| --- | --- |' + (version ? ' --- |' : ''));
     for (const [id, issue] of issues) {
-      const name = issue.repository.nameWithOwner;
-      const prefix = name.toLowerCase() === repository.toLowerCase() ? '' : name;
-      const link = `[${prefix}#${issue.number}](${issue.url})`;
+      const link = `[#${issue.number}](${issue.url})`;
       const value = cell(roadmaps.get(id) || 'Not set');
       lines.push(`| ${link} ${cell(issue.title)} | ${value} |` + (version ? ` ${version} |` : ''));
     }
@@ -298,6 +482,7 @@ async function openPull(github, repo, number) {
   if (pull?.state === 'closed') return null;
   ensure(pull?.state === 'open', 'Invalid PR state.');
   ensure(nonempty(pull.head?.sha) && shaPattern.test(pull.head.sha), 'Invalid PR head SHA.');
+  ensure(nonempty(pull.base?.ref), 'Invalid PR base ref.');
   return pull;
 }
 
@@ -323,13 +508,19 @@ async function resolvePull(github, context, options) {
   };
 }
 
-async function findClosingIssues({github, repo, number, eventName, payload, pull}, comment, wait) {
-  const issues = await closingIssues(github, repo, number);
+async function findClosingIssues(pr, comment, wait) {
+  const {eventName, payload, pull} = pr;
+  const {issues, defaultBranch, rawCount} = await closingIssues(pr);
+  if (pull.base.ref !== defaultBranch) {
+    // GitHub does not auto-link closing keywords on non-default base branches.
+    await addBodyClosingIssues(pr, issues);
+    return issues;
+  }
   // GitHub may still be indexing references after the PR is opened or edited.
-  if (!issues.size && eventName === 'pull_request_target' && ['opened', 'edited'].includes(payload.action) &&
-      (comment || closingKeyword.test(pull.body))) {
+  if (!rawCount && eventName === 'pull_request_target' && ['opened', 'edited'].includes(payload.action) &&
+      (comment || closingKeyword.test(pull.body ?? ''))) {
     await wait(2000);
-    return closingIssues(github, repo, number);
+    return (await closingIssues(pr)).issues;
   }
   return issues;
 }
@@ -345,10 +536,10 @@ async function queryRoadmaps(getOctokit, options, project, issues) {
 
 async function syncStickyComment(pr, comment, {issues, roadmaps, missing}) {
   if (!comment && !missing) return {skipped: false};
-  const {github, repo, number, repository, pull, suggestVersion, workflow, runUrl} = pr;
+  const {github, repo, number, pull, suggestVersion, workflow, runUrl} = pr;
   const version = issues.size && suggestVersion.toLowerCase() === 'true' ?
     await suggestedVersion(github, repo, pull) : null;
-  const body = renderComment(repository, issues, roadmaps, version, missing, workflow, runUrl);
+  const body = renderComment(issues, roadmaps, version, missing, workflow, runUrl);
   if (body === comment?.body) return {skipped: false};
   if (!await pr.stillCurrent()) return {skipped: true};
   if (comment) {

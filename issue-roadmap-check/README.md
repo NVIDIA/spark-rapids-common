@@ -16,8 +16,18 @@ limitations under the License.
 
 # Pre-merge issue Roadmap check
 
-This composite action checks every issue GitHub says an open pull request will
-close, including issues in other repositories. An issue needs a nonempty
+This composite action checks only closing issues in the PR's base repository.
+It skips cross-repository issues, including issues transferred elsewhere.
+
+- **Default branch** — Use only GitHub's `closingIssuesReferences`.
+- **Other base branches** — Combine `closingIssuesReferences` with closing
+  keywords in the PR body, such as `Fixes #7`, `Closes owner/repo#8`, or
+  `Resolves https://github.com/owner/repo/issues/9`. Repository names are
+  matched case-insensitively. Fenced code blocks, inline code, and HTML
+  comments are ignored. More than 20 distinct same-repository references
+  in the body fail the check.
+
+Each eligible issue needs a nonempty
 `Roadmap` single-select value in the configured GitHub Project. Issues outside
 the project also count as missing. The action never assigns a Roadmap.
 
@@ -31,7 +41,7 @@ otherwise stays silent.
 | Input | Default | Purpose |
 | --- | --- | --- |
 | `github-token` | Required | Use `${{ secrets.GITHUB_TOKEN }}` to read the PR, closing issues and base files, and maintain the PR comment. |
-| `project-token` | Required | Use a separate read-only secret such as `PROJECT_READ_TOKEN` with access to the project and all linked issues. |
+| `project-token` | Required | Use a separate read-only secret such as `PROJECT_READ_TOKEN` with access to the project and eligible issues. |
 | `project-url` | `https://github.com/orgs/NVIDIA/projects/4` | GitHub.com organization or user project URL. |
 | `suggest-version` | `true` | Set to `false` to omit the optional `Current target branch version` column. |
 | `pr-number` | Empty | Required for manual runs. Supply a positive decimal PR number without spaces or leading zeros. |
@@ -47,8 +57,8 @@ result. The action omits the column if the runner lacks `python3` to parse
 
 | `result` | Workflow job | Meaning |
 | --- | --- | --- |
-| `passed` | Success | Every linked closing issue has a Roadmap. |
-| `no_issues` | Success | No closing issues were found. The project token was unused. |
+| `passed` | Success | Every eligible closing issue has a Roadmap. |
+| `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
 | `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
 | `skipped` | Success | The event is ineligible, the PR is absent or closed, or the head changed during the check. |
 | `error` | Failed | A required check failed, for example because of permissions or incomplete API data. |
@@ -59,8 +69,9 @@ Use a runner that supports Node.js 24 actions. The action uses the Octokit
 clients provided by `actions/github-script@v9`. Pin the action to a reviewed
 full commit SHA by replacing `<full-commit-sha>` below. Keep this job free of
 PR checkouts and untrusted code. The action only uses GitHub.com APIs and never
-reads files at `head.sha`. It creates the read-only project client only when
-GitHub reports linked closing issues.
+reads files at `head.sha`. It resolves PR body references using `github-token`
+and creates the read-only project client only when eligible closing issues are
+found.
 
 The job grants the repository token PR read and comment write access
 (`pull-requests: write`) and issue read access (`issues: read`). Omit

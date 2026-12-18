@@ -39,8 +39,12 @@ function page(nodes, cursor = null) {
   return {nodes, pageInfo: {hasNextPage: cursor !== null, endCursor: cursor}};
 }
 
-function closing(connection) {
-  return {repository: {pullRequest: {closingIssuesReferences: connection}}};
+function closing(connection, defaultBranch = 'main') {
+  return {repository: {defaultBranchRef: {name: defaultBranch}, pullRequest: {closingIssuesReferences: connection}}};
+}
+
+function resolved(node) {
+  return {repository: {issueOrPullRequest: node ? {__typename: 'Issue', ...node} : null}};
 }
 
 function item(name = null, project = 'P') {
@@ -86,6 +90,7 @@ function fixture() {
     get: () => pr,
     listComments: () => [],
     closing: () => closing(page([issue()])),
+    resolveIssue: ({variables: {number}}) => resolved(issue(number)),
     projects: () => projects(['I7', page([item()])]),
     getContent: () => { throw http(404); },
     createComment: () => comment(),
@@ -107,7 +112,8 @@ function fixture() {
     return {
       hook: {wrap: (name, fn) => { assert.equal(name, 'request'); wrap = fn; }},
       graphql: async (query, variables) => {
-        const name = query.includes('closingIssuesReferences') ? 'closing' : 'projects';
+        const name = query.includes('closingIssuesReferences') ? 'closing' :
+          query.includes('issueOrPullRequest') ? 'resolveIssue' : 'projects';
         return (await send(name, 'POST', {url: '/graphql', query, variables})).data;
       },
       rest: {
@@ -153,6 +159,10 @@ function fixture() {
         assert.match(options.query, /projectItems\(first: 100, includeArchived: true, after: \$cursor\)/);
         assert.match(options.query, /fieldValueByName\(name: "Roadmap"\)/);
         assert.ok(options.variables.ids.length <= 50);
+      } else if (name === 'resolveIssue') {
+        const vars = options.variables;
+        assert.equal((vars.owner + '/' + vars.repo).toLowerCase(), repo.toLowerCase());
+        assert.ok(Number.isSafeInteger(vars.number) && vars.number > 0 && vars.number <= 2147483647);
       } else {
         const vars = options.variables ?? options;
         assert.equal(vars.owner + '/' + vars.repo, repo);
@@ -264,10 +274,12 @@ test('invalid inputs fail before accessing project data', async () => {
     assert.deepEqual(f.clients, []);
     if (key.startsWith('GITHUB_')) assert.deepEqual(f.calls, []);
   }
-  const f = fixture();
-  f.pr.head.sha = 'invalid';
-  await f.run('error');
-  assert.equal(f.calls.length, 1);
+  for (const mutate of [pr => { pr.head.sha = 'invalid'; }, pr => { pr.base.ref = ''; }]) {
+    const f = fixture();
+    mutate(f.pr);
+    await f.run('error');
+    assert.equal(f.calls.length, 1);
+  }
 });
 
 test('only opened and edited PRs with a closing hint wait once for references', async () => {
@@ -307,7 +319,7 @@ test('only opened and edited PRs with a closing hint wait once for references', 
 test('paginate closing issues and independently follow each project cursor', async () => {
   const f = fixture();
   f.api.closing = ({variables}) => variables.cursor ?
-    closing(page([issue(9, 'NVIDIA/cudf-spark-tools')])) : closing(page([issue()], 'more-issues'));
+    closing(page([issue(9)])) : closing(page([issue()], 'more-issues'));
   f.api.projects = ({variables: {ids, cursor}}) => {
     if (!cursor) return projects(['I9', page([item('26.02', 'other')], 'more')],
       ['I7', page([item(null, 'other')], 'more')]);
@@ -318,7 +330,7 @@ test('paginate closing issues and independently follow each project cursor', asy
   assert.deepEqual(f.requests('projects').map(p => [p.variables.ids, p.variables.cursor]),
     [[['I7', 'I9'], null], [['I7'], 'more'], [['I9'], 'more']]);
   const body = f.written('createComment');
-  assert.ok(body.includes('[#7]') && body.includes('[NVIDIA/cudf-spark-tools#9]'));
+  assert.ok(body.includes('[#7]') && body.includes('[#9]'));
   assert.match(body, /26\.12/);
   assert.doesNotMatch(body, /26\.02/);
   assert.equal(body.match(/Not set/g).length, 1);
@@ -451,7 +463,9 @@ test('returned and thrown GraphQL errors expose only messages in the workflow lo
 
 test('fail closed on missing or invalid closing issue data and unsafe links', async () => {
   for (const response of [
-    null, {repository: null}, {repository: {pullRequest: null}}, closing(null), closing(page([null])),
+    null, {repository: null}, {repository: {defaultBranchRef: null, pullRequest: {closingIssuesReferences: page([])}}},
+    closing(page([]), ''), {repository: {defaultBranchRef: {name: 'main'}, pullRequest: null}},
+    closing(null), closing(page([null])),
     closing({nodes: []}), closing(page([issue()], ' ')), closing(page([], 'next')),
     closing(page([issue(), issue()])), closing(page([{...issue(), title: null}])),
     closing(page([issue(7, 'NVIDIA/..')])), closing(page([{...issue(), id: ''}])),
@@ -466,13 +480,74 @@ test('fail closed on missing or invalid closing issue data and unsafe links', as
   }
 });
 
+test('skip inaccessible project items on either side of the target project', async () => {
+  const target = item('26.12');
+  for (const items of [[null, target], [target, null], [{project: null}, target]]) {
+    const f = fixture();
+    f.api.projects = () => projects(['I7', page(items)]);
+    await f.run('passed');
+  }
+});
+
+test('follow an all-null project page and report missing if no target is visible', async () => {
+  for (const last of [item('26.12'), null]) {
+    const f = fixture();
+    f.api.projects = ({variables}) => projects(['I7', variables.cursor ? page([last]) : page([null], 'c1')]);
+    await f.run(last ? 'passed' : 'missing');
+    assert.deepEqual(f.requests('projects').map(r => r.variables.cursor), [null, 'c1']);
+  }
+});
+
+test('accept partial GraphQL results only for forbidden null project items or projects', async () => {
+  const path = ['nodes', 0, 'projectItems', 'nodes', 0];
+  const failure = fields => Object.assign(new Error('project-secret'), {name: 'GraphqlResponseError', ...fields});
+  for (const hidden of [null, {project: null}]) {
+    const data = projects(['I7', page([hidden, item('26.12')])]);
+    const errors = [{type: 'FORBIDDEN', path: hidden === null ? path : [...path, 'project']}];
+    for (const response of [
+      {...data, errors}, {data, errors}, failure({data, errors}),
+      failure({response: {data}, errors}), failure({response: {data: {data, errors}}}),
+    ]) {
+      const f = fixture();
+      f.api.projects = () => {
+        if (response instanceof Error) throw response;
+        return response;
+      };
+      await f.run('passed');
+    }
+  }
+});
+
+test('reject project query errors outside the exact forbidden null slots', async () => {
+  const data = projects(['I7', page([item(), null, {project: null}])]);
+  const items = ['nodes', 0, 'projectItems', 'nodes'];
+  const forbidden = path => ({type: 'FORBIDDEN', path, message: 'Denied'});
+  for (const errors of [
+    [forbidden(['organization', 'projectV2'])], [forbidden(['nodes', 0])],
+    [forbidden(['nodes', 0, 'projectItems'])], [forbidden([...items, 0, 'fieldValueByName'])],
+    [forbidden([...items, 0])], [forbidden([...items, 0, 'project'])],
+    [forbidden([...items, 1, 'project'])], [forbidden([...items, 2])],
+    [forbidden([...items, 2, 'project', 'id'])], [forbidden([...items, '1'])],
+    [forbidden(['nodes', '0', 'projectItems', 'nodes', 1])], [forbidden([...items, 3])],
+    [forbidden(['nodes', 1, 'projectItems', 'nodes', 1])], [forbidden(null)],
+    [{...forbidden([...items, 1]), type: 'NOT_FOUND'}],
+    [forbidden([...items, 1]), forbidden(['organization', 'projectV2'])],
+  ]) {
+    const f = fixture();
+    f.api.projects = () => ({data, errors});
+    await f.run('error');
+    assert.match(f.errors[0], /GitHub GraphQL request failed: Denied/);
+  }
+});
+
 test('fail closed on incomplete project data, invalid fields and wrong issue IDs', async () => {
   const valid = projects(['I7', page([item('26.12')])]);
   for (const response of [
     null, {...valid, organization: {projectV2: null}}, {...valid, organization: {projectV2: {id: 'P', field: null}}},
     {...valid, organization: {projectV2: {id: 'P', field: {__typename: 'ProjectV2Field'}}}},
     {...valid, nodes: [null]}, projects(), projects(['I8', page([])]), projects(['I7', null]),
-    projects(['I7', page([null])]), projects(['I7', page([item('26.12', '')])]),
+    projects(['I7', page([false])]), projects(['I7', page([[]])]), projects(['I7', page([{}])]),
+    projects(['I7', page([item('26.12'), {project: {}}])]), projects(['I7', page([item('26.12', '')])]),
     projects(['I7', page([{project: {id: 'P'}}])]),
   ]) {
     const f = fixture();
@@ -486,9 +561,11 @@ test('fail closed on incomplete project data, invalid fields and wrong issue IDs
 });
 
 test('reject empty follow-up pages, repeated cursors, duplicate IDs and a changed project', async () => {
-  for (const last of [page([]), page([issue(8)], 'next'), page([issue()])]) {
+  for (const [last, branch] of [[page([]), 'main'], [page([issue(8)], 'next'), 'main'],
+    [page([issue()]), 'main'], [page([issue(8)]), 'other']]) {
     const f = fixture();
-    f.api.closing = ({variables}) => closing(variables.cursor ? last : page([issue()], 'next'));
+    f.api.closing = ({variables}) => closing(variables.cursor ? last : page([issue()], 'next'),
+      variables.cursor ? branch : 'main');
     await f.run('error');
     assert.deepEqual(f.clients, []);
   }
@@ -605,4 +682,176 @@ test('sanitize HTTP and network errors before failing the action', async () => {
     await f.run('error');
     assert.deepEqual(f.errors, [expected]);
   }
+});
+
+test('both base branches skip cross-repository issues without lookups, retries or project access', async () => {
+  for (const ref of ['main', 'branch-26.06']) {
+    const f = fixture();
+    Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
+    f.pr.base.ref = ref;
+    f.pr.body = 'Fixes NVIDIA/cudf-spark-tools#7, Closes https://github.com/other/cudf-spark/issues/8';
+    f.api.closing = () => closing(page([issue(9, 'other/repo')]));
+    await f.run('no_issues');
+    assert.deepEqual(f.clients, []);
+    assert.deepEqual(f.waits, []);
+    assert.deepEqual(f.requests('resolveIssue'), []);
+  }
+});
+
+test('default branch checks only native same-repository issues and ignores PR body references', async () => {
+  const f = fixture();
+  f.pr.body = 'Fixes #8';
+  f.api.closing = () => closing(page([issue(7, 'nvidia/CUDF-SPARK'), issue(9, 'NVIDIA/cudf-spark-jni')]));
+  await f.run('missing');
+  assert.deepEqual(f.requests('resolveIssue'), []);
+  assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7']);
+  const body = f.written('createComment');
+  assert.ok(body.includes('[#7]'));
+  assert.doesNotMatch(body, /#8|#9/);
+});
+
+test('non-default branch merges same-repository native links and distinct PR body references', async () => {
+  const f = fixture();
+  f.pr.base.ref = 'branch-26.06';
+  f.pr.body = [
+    'Fixes #7, fixes: #8',
+    'CLOSES:nvidia/CUDF-SPARK#9',
+    'Resolved https://github.com/nvidia/cudf-spark/issues/10/',
+    'Fixes https://github.com/NVIDIA/cudf-spark/issues/8.',
+    'Closes other/repo#11',
+    'Resolves https://github.com/other/repo/issues/12',
+  ].join('\n');
+  f.api.closing = () => closing(page([issue(7), issue(13, 'other/repo')]));
+  f.api.projects = () => projects(
+    ['I7', page([item('26.06')])],
+    ['I8', page([item('26.06')])],
+    ['I9', page([])],
+    ['I10', page([item('26.06')])],
+  );
+  await f.run('missing');
+  assert.deepEqual(f.waits, []);
+  assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), [8, 9, 10]);
+  assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7', 'I8', 'I9', 'I10']);
+  const body = f.written('createComment');
+  assert.deepEqual(body.match(/\[#\d+\]/g), ['[#7]', '[#8]', '[#9]', '[#10]']);
+});
+
+test('non-default branch strips Markdown code and comments and ignores non-closing syntax', async () => {
+  const f = fixture();
+  f.pr.base.ref = 'branch-26.06';
+  f.pr.body = [
+    '<!-- Template comment: Fixes #1 -->',
+    '<!-- Also with stray ` backtick Fixes #2 -->',
+    '```markdown',
+    '<!-- unclosed comment inside fence',
+    'Fixes #3',
+    '```',
+    '~~~text',
+    'Closes #4',
+    '~~~',
+    'Inline `Fixes #5` and double ``Resolves ` #6``, plus Fixes `something` #7 and Fixes <!-- note --> #8.',
+    'Non-closing: hot-fix #9, path/fix #10, Fixes #011, Fixes #12abc, This fixes a bug in #13.',
+    'Bad URLs: Fixes https://github.com/NVIDIA/cudf-spark/pull/14, ' +
+      'Fixes https://github.com/NVIDIA/cudf-spark/issues/15#issuecomment-1, ' +
+      'Fixes https://github.com/NVIDIA/cudf-spark/issues/16/timeline, ' +
+      'Fixes NVIDIA/..#17, Fixes #2147483648, Fixes http://github.com/NVIDIA/cudf-spark/issues/18.',
+    'Paragraph with stray ` backtick.',
+    '',
+    '`code` closes #21 and trailing ` does not hide (fixes #22).',
+    '',
+    'Later `code` does not swallow earlier paragraphs.',
+    '```',
+    'Fixes #23 inside unclosed fence',
+  ].join('\n');
+  f.api.closing = () => closing(page([]), 'main');
+  f.api.projects = () => projects(['I21', page([item('26.06')])], ['I22', page([item('26.06')])]);
+  await f.run('passed');
+  assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), [21, 22]);
+});
+
+test('non-default branch ignores PRs, missing issues and issues transferred to another repository', async () => {
+  for (const notFoundMode of ['returned', 'thrown']) {
+    const f = fixture();
+    Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
+    f.pr.base.ref = 'branch-26.06';
+    f.pr.body = 'Fixes #10, Closes #11, Resolves #12, Fixes #13';
+    f.api.closing = () => closing(page([]), 'main');
+    f.api.resolveIssue = ({variables: {number}}) => {
+      if (number === 10) return {repository: {issueOrPullRequest: {__typename: 'PullRequest'}}};
+      if (number === 11) return resolved(null);
+      if (number === 12) {
+        const errors = [{type: 'NOT_FOUND', message: 'Could not resolve to an Issue.'}];
+        if (notFoundMode === 'returned') return {repository: null, errors};
+        throw Object.assign(new Error('github-secret'), {errors});
+      }
+      return resolved(issue(99, 'other/transferred'));
+    };
+    await f.run('no_issues');
+    assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), [10, 11, 12, 13]);
+    assert.deepEqual(f.clients, []);
+  }
+});
+
+test('non-default branch deduplicates resolved issues by native issue ID', async () => {
+  const dup = fixture();
+  dup.pr.base.ref = 'branch-26.06';
+  dup.pr.body = 'Fixes #7, Closes #9';
+  dup.api.closing = () => closing(page([issue(9)]));
+  dup.api.resolveIssue = () => resolved(issue(9));
+  dup.api.projects = () => projects(['I9', page([item('26.06')])]);
+  await dup.run('passed');
+  assert.equal(dup.requests('resolveIssue').length, 1);
+  assert.deepEqual(dup.requests('projects')[0].variables.ids, ['I9']);
+});
+
+test('non-default branch fails closed on issue lookup errors, invalid payloads, and too many body refs', async () => {
+  for (const response of [
+    null, {}, {repository: null}, {repository: {}},
+    {repository: {issueOrPullRequest: {__typename: 'Unknown'}}},
+    resolved({...issue(7), url: 'https://evil.example/issues/7'}),
+    {repository: null, errors: [{type: 'FORBIDDEN', message: 'Forbidden'}]},
+    {repository: null, errors: [{type: 'NOT_FOUND', message: 'Missing'}, {type: 'FORBIDDEN', message: 'Denied'}]},
+  ]) {
+    const f = fixture();
+    f.pr.base.ref = 'branch-26.06';
+    f.pr.body = 'Fixes #7';
+    f.api.closing = () => closing(page([]), 'main');
+    f.api.resolveIssue = () => response;
+    await f.run('error');
+    assert.deepEqual(f.clients, []);
+  }
+
+  for (const error of [
+    http(503),
+    Object.assign(new Error('github-secret'), {errors: [{type: 'FORBIDDEN', message: 'Denied'}]}),
+  ]) {
+    const f = fixture();
+    f.pr.base.ref = 'branch-26.06';
+    f.pr.body = 'Fixes #7';
+    f.api.closing = () => closing(page([]), 'main');
+    f.api.resolveIssue = () => { throw error; };
+    await f.run('error');
+    assert.deepEqual(f.clients, []);
+  }
+
+  // Cross-repository references and duplicates do not count against the cap.
+  const withinCap = fixture();
+  withinCap.pr.base.ref = 'branch-26.06';
+  withinCap.pr.body = [
+    ...Array.from({length: 25}, (_, i) => `Fixes other/repo#${i + 1}`),
+    ...Array.from({length: 20}, (_, i) => `Fixes #${i + 1}`),
+    'Fixes #1',
+  ].join('\n');
+  withinCap.api.closing = () => closing(page([]), 'main');
+  withinCap.api.projects = () => projects(...Array.from({length: 20}, (_, i) => [`I${i + 1}`, page([item('26.06')])]));
+  await withinCap.run('passed');
+  assert.equal(withinCap.requests('resolveIssue').length, 20);
+
+  const overCap = fixture();
+  overCap.pr.base.ref = 'branch-26.06';
+  overCap.pr.body = Array.from({length: 21}, (_, i) => `Fixes #${i + 1}`).join('\n');
+  overCap.api.closing = () => closing(page([]), 'main');
+  await overCap.run('error');
+  assert.deepEqual(overCap.requests('resolveIssue'), []);
+  assert.deepEqual(overCap.clients, []);
 });
