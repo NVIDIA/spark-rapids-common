@@ -226,6 +226,8 @@ async function main() {
       const verifiedLagTips = new Set();
       let queuedAt;
       let startedAt;
+      let statusSyncDeadline;
+      let pendingSyncDeadline = Infinity;
       let pendingState;
       let pollRound = 0;
       const observeWorker = job => {
@@ -244,14 +246,16 @@ async function main() {
       };
       while (true) {
         pollRound++;
+        const pollRequestDeadline = identityConfirmed ? pendingSyncDeadline : jobDeadline;
+        pendingSyncDeadline = Infinity;
         // An opted-in worker may have started before this poll sees the new source.
         // Confirm its identity/allocation before deciding whether freshness is required.
-        await ensureCurrent(pinAfterStart);
+        await ensureCurrent(pinAfterStart, pollRequestDeadline);
         // Dispatch can return before the child's run metadata has finished initializing.
         let state;
         try {
           state = pendingState ?? await snapshot(
-            api, active, identityConfirmed ? 0 : jobDeadline, identityConfirmed ? Infinity : jobDeadline);
+            api, active, identityConfirmed ? 0 : jobDeadline, pollRequestDeadline);
           pendingState = undefined;
           if (!identityConfirmed && state.observedHeadSha) {
             const observedSha = state.observedHeadSha;
@@ -303,7 +307,7 @@ async function main() {
         }
         let {run, job, metadataPending} = state;
         if (pinAfterStart && !startedAt && (metadataPending || !acquired(job))) {
-          await currentSource(api, sourceRef, sourceSha);
+          await currentSource(api, sourceRef, sourceSha, pollRequestDeadline);
         }
         const progress = `Poll #${pollRound}: child ${active.id}; elapsed ${Math.round((Date.now() - dispatchedAt) / 1000)}s`;
         if (metadataPending) {
@@ -314,7 +318,8 @@ async function main() {
         }
         identityConfirmed = true;
         observeWorker(job);
-        if (run.status === 'completed' || job?.status === 'completed') {
+        if (run.status === 'completed' || job?.status === 'completed' ||
+            (startedAt && (run.conclusion === 'success' || job?.conclusion === 'success'))) {
           if (run.conclusion === 'success' || run.conclusion === null) {
             // Run and job APIs can publish completion at different times.
             ({run, job} = await confirmCompletion(api, active, state, (startedAt ?? Date.now()) + executionLimit,
@@ -334,31 +339,66 @@ async function main() {
           save(null);
           return;
         }
+        if (run.conclusion !== null || (job && job.conclusion !== null)) {
+          throw new Error(`Child ${active.id}: non-completed state has unexpected conclusion ` +
+            `(run ${run.status}/${String(run.conclusion)}; worker ${job?.status}/${String(job?.conclusion)}); no fallback`);
+        }
         if (startedAt) {
           if (Date.now() - startedAt >= executionLimit) {
             throw new Error(`Worker ${active.id}: execution timeout; no fallback`);
           }
-        } else if (job?.status === 'queued') {
+        } else if (statusSyncDeadline === undefined && run.status === 'queued' && job?.status === 'queued') {
           queuedAt ??= Date.now();
           if (Date.now() - queuedAt >= queueLimit) {
             // Re-read immediately before cancellation, then inspect allocation again after it.
             const latest = await snapshot(api, active);
             observeWorker(latest.job);
-            if (latest.run.status === 'completed' || latest.job?.status === 'completed') {
+            if (latest.run.status === 'completed' || latest.job?.status === 'completed' ||
+                (startedAt && (latest.run.conclusion === 'success' || latest.job?.conclusion === 'success'))) {
               // Process known completion before another API view can regress to queued.
               pendingState = latest;
               continue;
             }
+            if (latest.run.conclusion !== null || (latest.job && latest.job.conclusion !== null)) {
+              throw new Error(`Child ${active.id}: non-completed state has unexpected conclusion ` +
+                `(run ${latest.run.status}/${String(latest.run.conclusion)}; worker ${latest.job?.status}/${String(latest.job?.conclusion)}); no fallback`);
+            }
             if (startedAt) continue;
-            if (latest.job?.status !== 'queued') throw new Error('Child left the runner queue; no fallback');
+            if (latest.run.status === 'in_progress' && latest.job?.status === 'queued') {
+              // Run transitioned to in_progress ahead of job allocation visibility; reconcile without fallback.
+              pendingSyncDeadline = (statusSyncDeadline ??= Date.now() + 120000);
+              pendingState = latest;
+              continue;
+            }
+            if (latest.run.status !== 'queued' || latest.job?.status !== 'queued') {
+              throw new Error('Child left the runner queue; no fallback');
+            }
             await cancel(api, active.id, active);
             report(active, 'queue timeout; cancellation confirmed', queuedAt);
             active = null;
             save(null);
             break;
           }
+        } else if (job?.status === 'queued' && (run.status === 'in_progress' ||
+            (statusSyncDeadline !== undefined && run.status === 'queued') ||
+            (statusSyncDeadline === undefined && ['requested', 'pending', 'waiting'].includes(run.status) &&
+              Date.now() < jobDeadline))) {
+          // Reconcile transient run/job status lag without counting it toward queue fallback.
+          // Once run.status=in_progress is observed, never treat a stale queued view as fallback-eligible.
+          const syncDeadline = run.status === 'in_progress' || statusSyncDeadline !== undefined
+            ? (statusSyncDeadline ??= Date.now() + 120000)
+            : jobDeadline;
+          const remaining = syncDeadline - Date.now();
+          if (remaining <= 0) {
+            throw new Error(`Child state ${run.status}/${job.status} is not a runner queue; no fallback`);
+          }
+          pendingSyncDeadline = syncDeadline;
+          const wait = Math.min(5000, remaining);
+          console.log(`${progress}; run ${run.status}; worker ${job.status}; waiting for run/job status to align; next poll in ${wait / 1000}s`);
+          await sleep(wait);
+          continue;
         } else if (job) {
-          throw new Error(`Child state ${job.status} is not a runner queue; no fallback`);
+          throw new Error(`Child state ${run.status}/${job.status} is not a runner queue; no fallback`);
         }
         console.log(`${progress}; run ${run.status}; worker ${job?.status}; next poll in 60s (1 minute)`);
         await sleep(60000);
