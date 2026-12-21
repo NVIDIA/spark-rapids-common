@@ -64,6 +64,17 @@ function minutes(name, maximum, defaultValue) {
   return value * 60000;
 }
 
+function childPollDelay(remaining) {
+  // Reserve a final round of reads without polling back-to-back near expiry.
+  const readBudget = 2000;
+  if (remaining <= readBudget) return remaining;
+  return Math.min(5000, Math.max(1000, remaining - readBudget));
+}
+
+function metadataTimeout(observation) {
+  return `Worker metadata did not become valid within the 120s startup window; last observation: ${observation}`;
+}
+
 function candidates() {
   const requestedType = input('runner-type');
   const type = ['cpu', 'gpu'].includes(requestedType) ? `${requestedType}-amd64` : requestedType;
@@ -228,8 +239,12 @@ async function main() {
       let startedAt;
       let statusSyncDeadline;
       let pendingSyncDeadline = Infinity;
+      let pendingObservation;
       let pendingState;
       let pollRound = 0;
+      const pollTimeout = () => identityConfirmed
+        ? `Child ${active.id}: run/job sync timed out; Child state ${pendingObservation} is not a runner queue; no fallback`
+        : metadataTimeout(`Child ${active.id}: ${pendingObservation ?? 'first poll delayed'}`);
       const observeWorker = job => {
         const jobUrl = job?.html_url || (job?.id ? `${active.url}/job/${job.id}` : null);
         if (jobUrl && jobUrl !== active.jobUrl) {
@@ -248,12 +263,13 @@ async function main() {
         pollRound++;
         const pollRequestDeadline = identityConfirmed ? pendingSyncDeadline : jobDeadline;
         pendingSyncDeadline = Infinity;
-        // An opted-in worker may have started before this poll sees the new source.
-        // Confirm its identity/allocation before deciding whether freshness is required.
-        await ensureCurrent(pinAfterStart, pollRequestDeadline);
-        // Dispatch can return before the child's run metadata has finished initializing.
+        // A late timer is a child timeout, not a failed parent check. Allow the exact boundary poll.
+        if (Date.now() > pollRequestDeadline) throw new Error(pollTimeout());
         let state;
+        let readingChild = false;
         try {
+          await ensureCurrent(pinAfterStart, pollRequestDeadline);
+          readingChild = true;
           state = pendingState ?? await snapshot(
             api, active, identityConfirmed ? 0 : jobDeadline, pollRequestDeadline);
           pendingState = undefined;
@@ -298,20 +314,32 @@ async function main() {
               state = await snapshot(api, active, jobDeadline, jobDeadline);
             }
           }
+          readingChild = false;
+          // A successful snapshot supersedes the previous poll even if the source check is late.
+          pendingObservation = state.metadataPending;
+          // An opted-in worker may have started before this poll sees the new source.
+          if (pinAfterStart && !startedAt && (state.metadataPending || !acquired(state.job))) {
+            await currentSource(api, sourceRef, sourceSha, pollRequestDeadline);
+          }
         } catch (error) {
-          if (!identityConfirmed && Date.now() >= jobDeadline) {
-            throw new Error(`Worker metadata did not become valid within the 120s startup window` +
-              `; last observation: ${error.message}`);
+          const request = error.cause ?? error;
+          if (pendingObservation && request.code === 'API_DEADLINE') {
+            const message = Date.now() >= pollRequestDeadline
+              ? `${pollTimeout()}; ${request.message}`
+              : `${error.message}; last observation: Child ${active.id}: ${pendingObservation}`;
+            throw new Error(message, {cause: error});
+          }
+          if (readingChild && !identityConfirmed && Date.now() >= jobDeadline) {
+            throw new Error(metadataTimeout(error.message), {cause: error});
           }
           throw error;
         }
         let {run, job, metadataPending} = state;
-        if (pinAfterStart && !startedAt && (metadataPending || !acquired(job))) {
-          await currentSource(api, sourceRef, sourceSha, pollRequestDeadline);
-        }
         const progress = `Poll #${pollRound}: child ${active.id}; elapsed ${Math.round((Date.now() - dispatchedAt) / 1000)}s`;
         if (metadataPending) {
-          const wait = Math.min(5000, Math.max(0, jobDeadline - Date.now()));
+          const remaining = jobDeadline - Date.now();
+          if (remaining <= 0) throw new Error(pollTimeout());
+          const wait = childPollDelay(remaining);
           console.log(`${progress}; metadata pending (120s startup window): ${metadataPending}; next poll in ${wait / 1000}s`);
           await sleep(wait);
           continue;
@@ -367,6 +395,7 @@ async function main() {
             if (latest.run.status === 'in_progress' && latest.job?.status === 'queued') {
               // Run transitioned to in_progress ahead of job allocation visibility; reconcile without fallback.
               pendingSyncDeadline = (statusSyncDeadline ??= Date.now() + 120000);
+              pendingObservation = `${latest.run.status}/${latest.job.status}`;
               pendingState = latest;
               continue;
             }
@@ -388,12 +417,11 @@ async function main() {
           const syncDeadline = run.status === 'in_progress' || statusSyncDeadline !== undefined
             ? (statusSyncDeadline ??= Date.now() + 120000)
             : jobDeadline;
+          pendingObservation = `${run.status}/${job.status}`;
           const remaining = syncDeadline - Date.now();
-          if (remaining <= 0) {
-            throw new Error(`Child state ${run.status}/${job.status} is not a runner queue; no fallback`);
-          }
+          if (remaining <= 0) throw new Error(pollTimeout());
           pendingSyncDeadline = syncDeadline;
-          const wait = Math.min(5000, remaining);
+          const wait = childPollDelay(remaining);
           console.log(`${progress}; run ${run.status}; worker ${job.status}; waiting for run/job status to align; next poll in ${wait / 1000}s`);
           await sleep(wait);
           continue;

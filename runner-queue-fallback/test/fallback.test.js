@@ -1169,6 +1169,17 @@ test('persistent child run in_progress/null with queued job expires after bounde
   assert.match(f.errors.join('\n'), /Child state in_progress\/queued is not a runner queue; no fallback/);
 });
 
+test('late run/job sync poll reports the child state, not an inactive parent', async t => {
+  const f = fixture(t);
+  const started = f.now;
+  f.onDispatch = run => { run.status = 'in_progress'; };
+  f.onSleep = () => { if (f.now - started === 135000) f.now += 5; };
+  assert.equal(await f.run(), 1);
+  assert.match(f.errors[0], /Child 100:.*in_progress\/queued.*no fallback/);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  assert.equal(f.now - started, 135005);
+});
+
 test('stale queued view after observing run in_progress never triggers fallback and expires at the non-renewed 120s sync deadline', {timeout: 5000}, async t => {
   const f = fixture(t);
   process.env['INPUT_QUEUE-TIMEOUT-MINUTES'] = '2';
@@ -1215,6 +1226,18 @@ test('pre-cancel in_progress/queued split bounds parent job retry delays immedia
   assert.equal(f.runs.length, 1);
   assert.equal(f.runs[0].conclusion, 'cancelled');
   assert.match(f.errors.join('\n'), /Parent 7: active check failed.*request deadline exhausted/);
+});
+
+test('a pre-cancel split owns the deadline even on the first sync read', async t => {
+  const f = fixture(t);
+  let snapshots = 0;
+  f.beforeRequest = request => {
+    if (request.route === '/actions/runs/100' && ++snapshots === 3) f.runs[0].status = 'in_progress';
+    if (snapshots === 3 && request.route === '/actions/runs/7') f.now += 120001;
+  };
+  assert.equal(await f.run(), 1);
+  assert.match(f.errors[0], /Child 100:.*sync timed out.*in_progress\/queued.*no fallback/);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
 });
 
 for (const [label, mutate] of [
@@ -2400,6 +2423,93 @@ for (const delay of ['identity', 'run 404', 'jobs 404', 'empty jobs']) {
     assert.deepEqual(f.sleeps, [15000, 5000]);
     assert.equal(f.errors.length, 0);
     assert.equal(f.state(), null);
+  });
+}
+
+test('a worker visible just before startup expiry has time for the final verification reads', async t => {
+  const f = fixture(t);
+  const started = f.now;
+  f.beforeRequest = request => {
+    if (f.now - started >= 117000) f.now += 150;
+    if (request.route === '/actions/runs/100' && f.now - started < 117000) {
+      return Response.json({...f.runs[0], display_title: 'GPU CI worker'});
+    }
+  };
+  f.onSleep = () => {
+    if (f.now - started >= 117000 && !f.runs[0].conclusion) f.finish(f.runs[0], 'success');
+  };
+  assert.equal(await f.run(), 0);
+  assert.ok(f.now - started < 120000);
+  assert.deepEqual(f.events, ['dispatch:100', 'completed:100:success']);
+});
+
+test('late startup wakeup preserves the worker identity mismatch even when cleanup times out', async t => {
+  const f = fixture(t);
+  const started = f.now;
+  f.onDispatch = run => { run.display_title = 'GPU CI worker'; };
+  f.onSleep = () => { if (f.now - started === 120000) f.now += 5; };
+  f.onCancel = () => {};
+  assert.equal(await f.run(), 1);
+  assert.match(f.errors[0], /120s startup window; last observation: Child 100:.*display_title.*GPU CI worker/);
+  assert.match(f.errors[1], /Cancellation unconfirmed for child 100/);
+  const summary = fs.readFileSync(process.env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.match(summary, /failed: Worker metadata.*GPU CI worker.*actions\/runs\/100/);
+  assert.match(summary, /cleanup unconfirmed/);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100']);
+  assert.equal(f.state().id, 100);
+  assert.equal(f.now - started, 240005);
+});
+
+for (const route of ['/actions/runs/7', '/commits/refs%2Fheads%2Fmain']) {
+  test(`late ${route} response preserves the missing worker job at startup expiry`, async t => {
+    const f = trustedCacheFixture(t);
+    const started = f.now;
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/100/attempts/1/jobs') return Response.json({total_count: 0, jobs: []});
+      if (request.route === route && f.now - started >= 117000) f.now += 3100;
+    };
+    assert.equal(await f.run(), 1);
+    assert.match(f.errors[0], /120s startup window; last observation: Child 100: worker job is not visible/);
+    const summary = fs.readFileSync(process.env.GITHUB_STEP_SUMMARY, 'utf8');
+    assert.ok(summary.includes(`GitHub GET ${route}: request deadline exhausted`));
+    assert.doesNotMatch(f.errors[0], /active check failed/);
+    if (route.startsWith('/commits/')) {
+      const lastReads = f.requests.filter(r => r.at - started >= 117000 && r.at - started < 120000);
+      assert.deepEqual(lastReads.map(r => r.route), [
+        '/actions/runs/7', '/actions/runs/100', '/actions/runs/100/attempts/1/jobs', route,
+      ]);
+    }
+    assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+  });
+}
+
+test('a late source check does not blame an already recovered worker identity', async t => {
+  const f = trustedCacheFixture(t);
+  const started = f.now;
+  f.beforeRequest = request => {
+    if (f.now - started < 117000) {
+      if (request.route === '/actions/runs/100') return Response.json({...f.runs[0], display_title: 'GPU CI worker'});
+    } else if (request.route === '/commits/refs%2Fheads%2Fmain') f.now += 3100;
+  };
+  assert.equal(await f.run(), 1);
+  assert.match(f.errors[0], /GitHub GET \/commits\/.*request deadline exhausted/);
+  assert.doesNotMatch(f.errors[0], /identity mismatch|Worker metadata/);
+  assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
+});
+
+for (const status of [403, 503]) {
+  test(`parent HTTP ${status} on the last usable poll keeps the actual cause`, async t => {
+    const f = fixture(t);
+    const started = f.now;
+    f.onDispatch = run => { run.display_title = 'GPU CI worker'; };
+    f.beforeRequest = request => {
+      if (request.route === '/actions/runs/7' && f.now - started >= 117000) return new Response('', {status});
+    };
+    assert.equal(await f.run(), 1);
+    assert.match(f.errors[0], new RegExp(`GitHub GET /actions/runs/7:.*HTTP ${status}`));
+    assert.doesNotMatch(f.errors[0], /0s\/0s|Worker metadata did not become valid/);
+    if (status === 503) assert.match(f.errors[0], /Child 100:.*GPU CI worker/);
+    assert.deepEqual(f.events, ['dispatch:100', 'cancel:100', 'completed:100:cancelled']);
   });
 }
 

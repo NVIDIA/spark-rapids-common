@@ -52,8 +52,8 @@ function client({conditionalPolling = false} = {}) {
       (path.startsWith('/commits/') || /^\/actions\/runs\/\d+(?:\/attempts\/\d+\/jobs\?[^#]+)?$/.test(path));
     const previous = poll ? snapshots.get(path) : undefined;
     const retrySafe = method === 'GET' || path.endsWith('/cancel');
-    const deadlineError = () => Object.assign(
-      new Error(`GitHub ${method} ${path}: request deadline exhausted; no further API retry`),
+    const deadlineError = (detail = '') => Object.assign(
+      new Error(`GitHub ${method} ${path}: request deadline exhausted; no further API retry${detail}`),
       {code: 'API_DEADLINE'});
     // Do not retry dispatch POSTs: an ambiguous response may already have created a run.
     for (let attempt = 0; ; attempt++) {
@@ -124,7 +124,9 @@ function client({conditionalPolling = false} = {}) {
           : rateLimited ? 30000 : (attempt + 1) * 5000;
       const transient = rateLimited || response.status === 408 || response.status >= 500;
       if (retrySafe && transient && attempt < 2 && Number.isFinite(wait) && wait <= 60000) {
-        if (Date.now() + Math.max(1000, wait) > deadline) throw deadlineError();
+        if (Date.now() + Math.max(1000, wait) > deadline) {
+          throw deadlineError(` (HTTP ${response.status}; retry would exceed deadline)`);
+        }
         console.log(`GitHub ${method} ${path}: HTTP ${response.status}; retrying in ${Math.max(1, Math.ceil(wait / 1000))}s`);
         await sleep(Math.max(1000, wait));
         continue;
@@ -241,11 +243,11 @@ async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadli
   }
   const expected = {id: Number(id), run_attempt: Number(attempt), status: 'in_progress', conclusion: null};
   const startedAt = Date.now();
-  const budget = Math.max(0, startupDeadline - startedAt);
+  const pollDeadline = Math.min(startupDeadline || Infinity, requestDeadline);
+  const budget = Number.isFinite(pollDeadline) ? Math.max(0, pollDeadline - startedAt) : 0;
   let lastObservation = 'no response';
   let waited = false;
   while (true) {
-    const pollDeadline = Math.min(startupDeadline || Infinity, requestDeadline);
     let parent;
     try {
       parent = await api(`/actions/runs/${id}`, 'GET', undefined, pollDeadline);
