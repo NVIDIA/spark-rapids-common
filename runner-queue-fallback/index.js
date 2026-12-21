@@ -71,7 +71,13 @@ function childPollDelay(remaining) {
   return Math.min(5000, Math.max(1000, remaining - readBudget));
 }
 
-function metadataTimeout(observation) {
+function metadataTimeout(observation, startupDelay) {
+  if (startupDelay) {
+    return `Worker startup timed out after 120s. This may be a temporary GitHub Actions issue. ` +
+      `The run was queued ${startupDelay}. This timeout does not indicate a test failure or runner shortage. ` +
+      `Retry later only after both runs finish, cleanup is confirmed and you verify no workload started. ` +
+      `Use "Re-run failed jobs" on the parent workflow only; last observation: ${observation}`;
+  }
   return `Worker metadata did not become valid within the 120s startup window; last observation: ${observation}`;
 }
 
@@ -240,11 +246,12 @@ async function main() {
       let statusSyncDeadline;
       let pendingSyncDeadline = Infinity;
       let pendingObservation;
+      let startupDelay;
       let pendingState;
       let pollRound = 0;
       const pollTimeout = () => identityConfirmed
         ? `Child ${active.id}: run/job sync timed out; Child state ${pendingObservation} is not a runner queue; no fallback`
-        : metadataTimeout(`Child ${active.id}: ${pendingObservation ?? 'first poll delayed'}`);
+        : metadataTimeout(`Child ${active.id}: ${pendingObservation ?? 'first poll delayed'}`, startupDelay);
       const observeWorker = job => {
         const jobUrl = job?.html_url || (job?.id ? `${active.url}/job/${job.id}` : null);
         if (jobUrl && jobUrl !== active.jobUrl) {
@@ -266,14 +273,14 @@ async function main() {
         // A late timer is a child timeout, not a failed parent check. Allow the exact boundary poll.
         if (Date.now() > pollRequestDeadline) throw new Error(pollTimeout());
         let state;
-        let readingChild = false;
         try {
           await ensureCurrent(pinAfterStart, pollRequestDeadline);
-          readingChild = true;
           state = pendingState ?? await snapshot(
             api, active, identityConfirmed ? 0 : jobDeadline, pollRequestDeadline);
           pendingState = undefined;
           if (!identityConfirmed && state.observedHeadSha) {
+            pendingObservation = state.metadataPending;
+            startupDelay = undefined;
             const observedSha = state.observedHeadSha;
             if (!verifiedObserved.has(observedSha)) {
               await verifyWorkflowAdvance(
@@ -314,23 +321,27 @@ async function main() {
               state = await snapshot(api, active, jobDeadline, jobDeadline);
             }
           }
-          readingChild = false;
           // A successful snapshot supersedes the previous poll even if the source check is late.
           pendingObservation = state.metadataPending;
+          startupDelay = state.startupDelay;
           // An opted-in worker may have started before this poll sees the new source.
           if (pinAfterStart && !startedAt && (state.metadataPending || !acquired(state.job))) {
             await currentSource(api, sourceRef, sourceSha, pollRequestDeadline);
           }
         } catch (error) {
           const request = error.cause ?? error;
+          if (request.childObservation) {
+            pendingObservation = request.childObservation;
+            startupDelay = undefined;
+          }
           if (pendingObservation && request.code === 'API_DEADLINE') {
             const message = Date.now() >= pollRequestDeadline
               ? `${pollTimeout()}; ${request.message}`
               : `${error.message}; last observation: Child ${active.id}: ${pendingObservation}`;
             throw new Error(message, {cause: error});
           }
-          if (readingChild && !identityConfirmed && Date.now() >= jobDeadline) {
-            throw new Error(metadataTimeout(error.message), {cause: error});
+          if (error.code === 'WORKER_METADATA_TIMEOUT') {
+            throw new Error(metadataTimeout(error.message, error.startupDelay), {cause: error});
           }
           throw error;
         }
@@ -435,7 +446,7 @@ async function main() {
     throw new Error('All runner candidates exhausted their queue deadlines');
   } catch (error) {
     // Keep the primary failure visible even if cleanup encounters a separate API error.
-    fail(error);
+    fail(error, active?.jobUrl ? undefined : active?.url);
     if (active?.id) report(active, `failed: ${error.message}`);
   } finally {
     // The post action covers parent cancellation that terminates this process before finally runs.
