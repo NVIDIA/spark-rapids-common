@@ -27,14 +27,22 @@ It skips cross-repository issues, including issues transferred elsewhere.
   comments are ignored. More than 20 distinct same-repository references
   in the body fail the check.
 
-Each eligible issue needs a nonempty
-`Roadmap` single-select value in the configured GitHub Project. Issues outside
-the project also count as missing. The action never assigns a Roadmap.
+The same rules apply to every base branch after deduplication.
 
-The first missing value posts a sticky PR comment and fails the workflow job so
-collaborators can use the native GitHub Actions **Re-run** button after
-updating the project. A passing check updates an existing reminder and
-otherwise stays silent.
+- A link is invalid if the issue is `CLOSED` with reason `DUPLICATE` or
+  `NOT_PLANNED`, or has a label listed in `invalid-issue-labels`. By default,
+  these are `duplicate`, `wontfix`, and `invalid`. Matching labels take
+  precedence even on `COMPLETED` issues or alongside `? - Needs Triage`.
+  Link the canonical issue, remove the closing keyword, or re-triage the issue.
+- All other issues need a nonempty `Roadmap` single-select value in the
+  configured GitHub Project. By default, this includes issues labeled only
+  `? - Needs Triage` and issues closed as `COMPLETED`, including backports to `release/*`.
+  Issues outside the project count as missing. The action never assigns a Roadmap.
+
+Invalid links and missing Roadmaps both fail the job and appear in one sticky
+PR comment. After correcting the links or Roadmaps, use GitHub Actions
+**Re-run** to refresh the comment. A passing check updates an existing reminder
+and otherwise stays silent.
 
 ## Inputs
 
@@ -43,8 +51,15 @@ otherwise stays silent.
 | `github-token` | Required | Use `${{ secrets.GITHUB_TOKEN }}` to read the PR, closing issues and base files, and maintain the PR comment. |
 | `project-token` | Required | Use a separate read-only secret such as `PROJECT_READ_TOKEN` with access to the project and eligible issues. |
 | `project-url` | `https://github.com/orgs/NVIDIA/projects/4` | GitHub.com organization or user project URL. |
+| `invalid-issue-labels` | `duplicate,wontfix,invalid` | Replace the default list with comma- or newline-separated label names. |
 | `suggest-version` | `true` | Set to `false` to omit the optional `Current target branch version` column. |
 | `pr-number` | Empty | Required for manual runs. Supply a positive decimal PR number without spaces or leading zeros. |
+
+Label names can contain spaces and punctuation, but no control characters,
+and are limited to 50 characters each. The action trims names, ignores case,
+and removes duplicates. The comment shows the first match in configured order.
+Set `invalid-issue-labels` to `''` or whitespace to skip label queries.
+The action still checks closure reasons.
 
 When enabled, the target branch version comes from the direct project version
 in `pom.xml` at `base.sha`. For `NVIDIA/cudf-spark` targeting `gh-pages`, it
@@ -57,7 +72,8 @@ result. The action omits the column if the runner lacks `python3` to parse
 
 | `result` | Workflow job | Meaning |
 | --- | --- | --- |
-| `passed` | Success | Every eligible closing issue has a Roadmap. |
+| `passed` | Success | All closing issue links are valid and every issue has a Roadmap. |
+| `invalid_issue` | Failed | At least one closing issue link is invalid. This result takes precedence if other issues also lack a Roadmap. |
 | `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
 | `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
 | `skipped` | Success | The event is ineligible, the PR is missing or closed, the base branch or body changed before a comment write, or an automatic run found `[bot]` in the title. |
@@ -69,9 +85,9 @@ Use a runner that supports Node.js 24 actions. The action uses the Octokit
 clients provided by `actions/github-script@v9`. Pin the action to a reviewed
 full commit SHA by replacing `<full-commit-sha>` below. Keep this job free of
 PR checkouts and untrusted code. The action only uses GitHub.com APIs and never
-reads files at `head.sha`. It resolves PR body references using `github-token`
-and creates the read-only project client only when eligible closing issues are
-found.
+reads files at `head.sha`. It uses `github-token` for PR body references and
+issue labels. It creates the read-only project client only when at least one
+valid link requires a Roadmap check.
 
 The job grants the repository token PR read and comment write access
 (`pull-requests: write`) and issue read access (`issues: read`). Omit

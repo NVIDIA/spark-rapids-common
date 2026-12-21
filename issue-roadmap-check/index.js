@@ -44,6 +44,7 @@ function optionsFromEnv(env) {
     repository: env.GITHUB_REPOSITORY,
     get projectToken() { return env.PROJECT_TOKEN; },
     projectUrl: env.PROJECT_URL ?? 'https://github.com/orgs/NVIDIA/projects/4',
+    invalidIssueLabels: env.INVALID_ISSUE_LABELS ?? 'duplicate,wontfix,invalid',
     suggestVersion: env.SUGGEST_VERSION ?? 'true',
     prNumber: env.PR_NUMBER,
   };
@@ -74,7 +75,9 @@ function graphqlErrors(source) {
 }
 
 function isNotFoundErrors(errors) {
-  return Array.isArray(errors) && errors.length > 0 && errors.every(e => e?.type === 'NOT_FOUND');
+  // A missing field such as labels does not mean the issue itself is missing.
+  return Array.isArray(errors) && errors.length > 0 && errors.every(e => e?.type === 'NOT_FOUND' &&
+    (!e.path || ['repository', 'issueOrPullRequest'].includes(e.path.at(-1))));
 }
 
 function checkGraphqlErrors(errors) {
@@ -99,6 +102,15 @@ function parseProject(url) {
   const match = /^https:\/\/github\.com\/(orgs|users)\/([a-zA-Z0-9-]+)\/projects\/([1-9]\d*)\/?$/.exec(url);
   ensure(match && positive(Number(match[3])), 'Invalid project-url.');
   return {owner: match[1] === 'orgs' ? 'organization' : 'user', login: match[2], number: Number(match[3])};
+}
+
+function parseInvalidIssueLabels(value) {
+  ensure(typeof value === 'string', 'Expected a string for invalid-issue-labels.');
+  if (!value.trim()) return [];
+  const names = value.split(/[,\r\n]/).map(name => name.trim()).filter(Boolean);
+  ensure(names.length && names.every(name => [...name].length <= 50 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
+    'Expected label names of 1 to 50 characters without control characters in invalid-issue-labels.');
+  return [...new Set(names.map(name => name.toLowerCase()))];
 }
 
 function eventNumber({eventName, payload}, options) {
@@ -135,7 +147,17 @@ function validateIssue(issue) {
     issue.url === `https://github.com/${name}/issues/${issue.number}`, 'Invalid or duplicate linked issue.');
 }
 
-async function closingIssues({github, repo, number, repository}) {
+const issueFragment = `
+  fragment LinkedIssue on Issue {
+    id number title url state stateReason
+    repository { nameWithOwner }
+    labels(first: 100) @include(if: $includeLabels) {
+      nodes { name }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+
+async function closingIssues({github, repo, number, repository, includeLabels}) {
   const issues = new Map();
   const seenIds = new Set();
   const seen = new Set();
@@ -143,17 +165,18 @@ async function closingIssues({github, repo, number, repository}) {
   let cursor = null;
   do {
     const data = await graphql(github, `
-      query ClosingIssues($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+      query ClosingIssues($owner: String!, $repo: String!, $number: Int!, $cursor: String, $includeLabels: Boolean!) {
         repository(owner: $owner, name: $repo) {
           defaultBranchRef { name }
           pullRequest(number: $number) {
             closingIssuesReferences(first: 50, after: $cursor) {
-              nodes { id number title url repository { nameWithOwner } }
+              nodes { ...LinkedIssue }
               pageInfo { hasNextPage endCursor }
             }
           }
         }
-      }`, {...repo, number, cursor});
+      }
+      ${issueFragment}`, {...repo, number, cursor, includeLabels});
     const branch = data?.repository?.defaultBranchRef?.name;
     ensure(nonempty(branch) && (!defaultBranch || defaultBranch === branch),
       'Missing or inconsistent repository default branch.');
@@ -256,19 +279,20 @@ function parseBodyClosingReferences(body, repository) {
   return numbers;
 }
 
-async function resolveIssue(github, repo, number) {
+async function resolveIssue(github, repo, number, includeLabels) {
   const query = `
-    query ResolveIssue($owner: String!, $repo: String!, $number: Int!) {
+    query ResolveIssue($owner: String!, $repo: String!, $number: Int!, $includeLabels: Boolean!) {
       repository(owner: $owner, name: $repo) {
         issueOrPullRequest(number: $number) {
           __typename
-          ... on Issue { id number title url repository { nameWithOwner } }
+          ...LinkedIssue
         }
       }
-    }`;
+    }
+    ${issueFragment}`;
   let data;
   try {
-    data = await github.graphql(query, {...repo, number});
+    data = await github.graphql(query, {...repo, number, includeLabels});
   } catch (error) {
     const errors = graphqlErrors(error);
     if (isNotFoundErrors(errors)) return null;
@@ -286,19 +310,72 @@ async function resolveIssue(github, repo, number) {
   return node;
 }
 
-async function addBodyClosingIssues({github, repo, repository, pull}, issues) {
+async function addBodyClosingIssues({github, repo, repository, pull, includeLabels}, issues) {
   const numbers = parseBodyClosingReferences(pull.body, repository);
   if (!numbers.size) return;
   const existing = new Set([...issues.values()].map(issue => issue.number));
   for (const number of numbers) {
     if (existing.has(number)) continue;
-    const issue = await resolveIssue(github, repo, number);
+    const issue = await resolveIssue(github, repo, number, includeLabels);
     if (!issue || issues.has(issue.id)) continue;
     // Re-check after resolution in case the issue was transferred to another repository.
     if (!sameRepository(issue.repository.nameWithOwner, repository)) continue;
     issues.set(issue.id, issue);
     existing.add(issue.number);
   }
+}
+
+async function findInvalidLabel(github, issue, invalidIssueLabels) {
+  if (!invalidIssueLabels.length) return null;
+  const labels = new Set();
+  const seen = new Set();
+  let page = issue.labels;
+  let cursor = null;
+  for (;;) {
+    const {nodes, next} = connection(page, cursor, seen);
+    for (const label of nodes) {
+      ensure(nonempty(label.name), 'Missing or invalid issue label.');
+      labels.add(label.name.trim().toLowerCase());
+    }
+    if (!next) return invalidIssueLabels.find(name => labels.has(name));
+
+    cursor = next;
+    const data = await graphql(github, `
+      query IssueLabels($id: ID!, $cursor: String!) {
+        node(id: $id) {
+          ... on Issue {
+            id
+            labels(first: 100, after: $cursor) {
+              nodes { name }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }`, {id: issue.id, cursor});
+    ensure(data?.node?.id === issue.id, 'Label query did not return the expected issue.');
+    page = data.node.labels;
+  }
+}
+
+async function classifyIssues({github, invalidIssueLabels}, issues) {
+  const invalid = new Map();
+  const roadmapIds = [];
+  const invalidCloseReasons = ['DUPLICATE', 'NOT_PLANNED'];
+  const stateReasons = [null, 'REOPENED', 'COMPLETED', ...invalidCloseReasons];
+  for (const [id, issue] of issues) {
+    const {state, stateReason} = issue;
+    ensure(['OPEN', 'CLOSED'].includes(state) && stateReasons.includes(stateReason),
+      'Missing or invalid issue state or state reason.');
+    const label = await findInvalidLabel(github, issue, invalidIssueLabels);
+    if (state === 'CLOSED' && invalidCloseReasons.includes(stateReason)) {
+      invalid.set(id, `closed as ${stateReason.toLowerCase().replace('_', ' ')}`);
+    } else if (label) {
+      invalid.set(id, `${label} label`);
+    } else {
+      roadmapIds.push(id);
+    }
+  }
+  return {invalid, roadmapIds};
 }
 
 function isInaccessibleProjectItem(error, data) {
@@ -430,13 +507,19 @@ function cell(text) {
     .replace(/:\/\/|www\./gi, '\u200b$&\u200b').replace(/[\\|[\]`*_~]/g, '\\$&');
 }
 
-function renderComment(issues, roadmaps, version, missing, workflow, runUrl) {
+function renderComment({issues, invalid, roadmaps, missing}, version, workflow, runUrl) {
   const lines = [
     marker,
-    `### ${missing ? '🔴' : '🟢'} Issue Roadmap check`,
+    `### ${invalid.size || missing ? '🔴' : '🟢'} Issue Roadmap check`,
     '',
   ];
-  if (missing) lines.push('Please set the issue Roadmap before merging this PR.', '');
+  if (invalid.size) {
+    lines.push('For invalid links, use the canonical issue, remove the closing keyword, or re-triage the issue.', '');
+  }
+  if (missing) {
+    lines.push(invalid.size ? 'Please set the Roadmap for issues marked "Not set".' :
+      'Please set the issue Roadmap before merging this PR.', '');
+  }
   if (!issues.size) {
     lines.push('No linked closing issues require a Roadmap.');
   } else {
@@ -444,8 +527,10 @@ function renderComment(issues, roadmaps, version, missing, workflow, runUrl) {
       '| --- | --- |' + (version ? ' --- |' : ''));
     for (const [id, issue] of issues) {
       const link = `[#${issue.number}](${issue.url})`;
-      const value = cell(roadmaps.get(id) || 'Not set');
-      lines.push(`| ${link} ${cell(issue.title)} | ${value} |` + (version ? ` ${version} |` : ''));
+      const reason = invalid.get(id);
+      const value = cell(reason ? `Invalid link (${reason})` : roadmaps.get(id) || 'Not set');
+      const targetVersion = reason ? '—' : version;
+      lines.push(`| ${link} ${cell(issue.title)} | ${value} |` + (version ? ` ${targetVersion} |` : ''));
     }
   }
   const workflowName = cell(nonempty(workflow) ? workflow : 'Issue Roadmap check');
@@ -501,10 +586,12 @@ async function resolvePull(github, context, options) {
   const pull = await openPull(github, repo, number);
   if (!isEligible(pull)) return null;
 
+  const invalidIssueLabels = parseInvalidIssueLabels(options.invalidIssueLabels);
   const workflow = nonempty(context.workflow) ? context.workflow : null;
   const runUrl = positive(context.runId) ? `https://github.com/${repository}/actions/runs/${context.runId}` : null;
   return {
     github, repo, repository, number, pull, eventName, payload, suggestVersion, workflow, runUrl,
+    invalidIssueLabels, includeLabels: invalidIssueLabels.length > 0,
     async stillCurrent() {
       // The default workflow does not start a replacement run for a push.
       const current = await openPull(github, repo, number);
@@ -530,21 +617,21 @@ async function findClosingIssues(pr, comment, wait) {
   return issues;
 }
 
-async function queryRoadmaps(getOctokit, options, project, issues) {
-  if (!issues.size) return new Map();
+async function queryRoadmaps(getOctokit, options, project, ids) {
+  if (!ids.length) return new Map();
   const token = options.projectToken;
   ensure(nonempty(token), 'A required GitHub token is missing.');
   const client = getOctokit(token, {baseUrl: apiUrl});
   configureRequests(client);
-  return readRoadmaps(client, project, [...issues.keys()]);
+  return readRoadmaps(client, project, ids);
 }
 
-async function syncStickyComment(pr, comment, {issues, roadmaps, missing}) {
-  if (!comment && !missing) return {skipped: false};
+async function syncStickyComment(pr, comment, result) {
+  if (!comment && !result.invalid.size && !result.missing) return {skipped: false};
   const {github, repo, number, pull, suggestVersion, workflow, runUrl} = pr;
-  const version = issues.size && suggestVersion.toLowerCase() === 'true' ?
+  const version = result.roadmaps.size && suggestVersion.toLowerCase() === 'true' ?
     await suggestedVersion(github, repo, pull) : null;
-  const body = renderComment(issues, roadmaps, version, missing, workflow, runUrl);
+  const body = renderComment(result, version, workflow, runUrl);
   if (body === comment?.body) return {skipped: false};
   if (!await pr.stillCurrent()) return {skipped: true};
   if (comment) {
@@ -554,6 +641,15 @@ async function syncStickyComment(pr, comment, {issues, roadmaps, missing}) {
     await github.rest.issues.createComment({...repo, issue_number: number, body, request: {retries: 0}});
   }
   return {skipped: false};
+}
+
+function reportResult(core, {issues, invalid, missing}) {
+  const failures = [];
+  if (invalid.size) failures.push('Invalid closing issue links. See the PR comment for details.');
+  if (missing) failures.push('One or more linked closing issues need a Roadmap.');
+  if (!failures.length) return issues.size ? 'passed' : 'no_issues';
+  core.setFailed(failures.join(' '));
+  return invalid.size ? 'invalid_issue' : 'missing';
 }
 
 async function run({github, getOctokit, context, core, options, wait = sleep}) {
@@ -566,20 +662,17 @@ async function run({github, getOctokit, context, core, options, wait = sleep}) {
   ensure(/^(true|false)$/i.test(pr.suggestVersion), 'Invalid suggest-version.');
   const comment = await stickyComment(github, pr.repo, pr.number);
 
-  // 3. Find closing issues, then read their Roadmaps only if needed.
+  // 3. Classify the merged closing issues and check Roadmaps only for valid links.
   const issues = await findClosingIssues(pr, comment, wait);
-  const roadmaps = await queryRoadmaps(getOctokit, options, project, issues);
+  const {invalid, roadmapIds} = await classifyIssues(pr, issues);
+  const roadmaps = await queryRoadmaps(getOctokit, options, project, roadmapIds);
   const missing = [...roadmaps.values()].some(value => !value);
-  const result = {issues, roadmaps, missing};
+  const result = {issues, invalid, roadmaps, missing};
 
-  // 4. Sync the sticky comment and fail the job if any Roadmap is missing.
+  // 4. Sync the sticky comment before reporting link and Roadmap failures.
   const synced = await syncStickyComment(pr, comment, result);
   if (synced.skipped) return 'skipped';
-  if (missing) {
-    core.setFailed('One or more linked closing issues need a Roadmap.');
-    return 'missing';
-  }
-  return issues.size ? 'passed' : 'no_issues';
+  return reportResult(core, result);
 }
 
 async function check(args) {

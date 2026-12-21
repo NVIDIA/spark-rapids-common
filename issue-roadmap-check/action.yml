@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: Issue Roadmap check
-description: Check the Roadmap of every issue a pull request will close
+description: Validate closing issue links and check Roadmaps for valid links
 inputs:
   github-token:
     description: Repository token for PR and issue reads and PR comments
@@ -25,6 +25,10 @@ inputs:
     description: GitHub organization or user project URL
     required: false
     default: 'https://github.com/orgs/NVIDIA/projects/4'
+  invalid-issue-labels:
+    description: Comma- or newline-separated labels that invalidate closing links. Set to '' to ignore labels.
+    required: false
+    default: 'duplicate,wontfix,invalid'
   suggest-version:
     description: Show the target branch version when available
     required: false
@@ -35,7 +39,7 @@ inputs:
     default: ''
 outputs:
   result:
-    description: Check outcome (passed, missing, no_issues, skipped or error)
+    description: Check outcome (passed, invalid_issue, missing, no_issues, skipped or error)
     value: ${{ steps.check.outputs.result }}
 runs:
   using: composite
@@ -47,6 +51,7 @@ runs:
         ROADMAP_ACTION_PATH: ${{ github.action_path }}
         PROJECT_TOKEN: ${{ inputs.project-token }}
         PROJECT_URL: ${{ inputs.project-url }}
+        INVALID_ISSUE_LABELS: ${{ inputs.invalid-issue-labels }}
         SUGGEST_VERSION: ${{ inputs.suggest-version }}
         PR_NUMBER: ${{ inputs.pr-number }}
       with:

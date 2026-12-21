@@ -32,6 +32,7 @@ const defaultRunUrl = `https://github.com/${repo}/actions/runs/${defaultRunId}`;
 
 function issue(number = 7, name = repo) {
   return {id: `I${number}`, number, title: `Fix issue ${number}`,
+    state: 'OPEN', stateReason: null, labels: page([]),
     url: `https://github.com/${name}/issues/${number}`, repository: {nameWithOwner: name}};
 }
 
@@ -113,7 +114,8 @@ function fixture() {
       hook: {wrap: (name, fn) => { assert.equal(name, 'request'); wrap = fn; }},
       graphql: async (query, variables) => {
         const name = query.includes('closingIssuesReferences') ? 'closing' :
-          query.includes('issueOrPullRequest') ? 'resolveIssue' : 'projects';
+          query.includes('issueOrPullRequest') ? 'resolveIssue' :
+          query.includes('query IssueLabels') ? 'labels' : 'projects';
         return (await send(name, 'POST', {url: '/graphql', query, variables})).data;
       },
       rest: {
@@ -142,7 +144,8 @@ function fixture() {
       wait: async ms => waits.push(ms)});
     assert.equal(result, expected, errors.join('\n') || undefined);
     assert.deepEqual(outputs, [['result', expected]]);
-    assert.equal(errors.length, expected === 'error' || expected === 'missing' ? 1 : 0);
+    assert.equal(errors.length, ['error', 'invalid_issue', 'missing'].includes(expected) ? 1 : 0);
+    if (expected === 'invalid_issue') assert.match(errors[0], /invalid closing issue/i);
     if (expected === 'missing') assert.equal(errors[0], 'One or more linked closing issues need a Roadmap.');
     assert.doesNotMatch([...errors, ...warnings].join('\n'), /github-secret|project-secret/);
     assert.ok(clients.length <= 1);
@@ -154,11 +157,21 @@ function fixture() {
       assert.equal(options.request.proxy, true);
       assert.equal(Object.hasOwn(options.request, 'retries'), name === 'createComment');
       assert.equal(options.request.retries, name === 'createComment' ? 0 : undefined);
+      if (name === 'closing' || name === 'resolveIssue') {
+        assert.match(options.query, /\.\.\.LinkedIssue/);
+        assert.match(options.query, /fragment LinkedIssue on Issue\s*\{[^}]*state stateReason/);
+        assert.match(options.query, /\$includeLabels: Boolean!/);
+        assert.match(options.query, /labels\(first: 100\) @include\(if: \$includeLabels\)/);
+        assert.match(options.query, /nodes \{ name \}\s*pageInfo \{ hasNextPage endCursor \}/);
+        assert.equal(options.variables.includeLabels, env.INVALID_ISSUE_LABELS?.trim() !== '');
+      }
       if (name === 'projects') {
         assert.match(options.query, /projectV2\(number: \$number\)/);
         assert.match(options.query, /projectItems\(first: 100, includeArchived: true, after: \$cursor\)/);
         assert.match(options.query, /fieldValueByName\(name: "Roadmap"\)/);
         assert.ok(options.variables.ids.length <= 50);
+      } else if (name === 'labels') {
+        assert.match(options.query, /labels\(first: 100, after: \$cursor\)/);
       } else if (name === 'resolveIssue') {
         const vars = options.variables;
         assert.equal((vars.owner + '/' + vars.repo).toLowerCase(), repo.toLowerCase());
@@ -190,10 +203,14 @@ test('github-script uses the repository token, enables built-in retries and retu
   const action = readFileSync(join(__dirname, '..', 'action.yml'), 'utf8');
   assert.match(action, /uses: actions\/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0/);
   assert.ok(action.includes('github-token: ${{ inputs.github-token }}'));
+  assert.match(action,
+    /invalid-issue-labels:\s+description: .+\s+required: false\s+default: 'duplicate,wontfix,invalid'/);
+  assert.ok(action.includes('INVALID_ISSUE_LABELS: ${{ inputs.invalid-issue-labels }}'));
   assert.match(action, /debug: false/);
   assert.match(action, /retries: 3/);
   assert.match(action, /retry-exempt-status-codes: 400,401,403,404,409,422/);
   assert.match(action, /result-encoding: string/);
+  assert.match(action, /Check outcome .*invalid_issue/);
   assert.match(action, /return await check\(\{github, getOctokit, context, core,/);
   assert.doesNotMatch(action, /status-context|cooldown-seconds/);
   assert.doesNotMatch(action.split('script: |')[1], /\$\{\{/);
@@ -324,6 +341,175 @@ test('only opened and edited PRs with a closing hint wait once for references', 
     f.api.closing = () => closing(page([]));
     await f.run('no_issues');
     assert.deepEqual(f.waits, []);
+  }
+});
+
+test('invalid closing links fail without reading the project token or suggesting a version', async () => {
+  for (const [stateReason, labels, reason] of [
+    ['NOT_PLANNED', [], 'closed as not planned'],
+    ['NOT_PLANNED', ['wontfix'], 'closed as not planned'],
+    ['DUPLICATE', [], 'closed as duplicate'],
+    ['COMPLETED', ['? - Needs Triage', 'duplicate'], 'duplicate label'],
+    ['COMPLETED', ['invalid'], 'invalid label'],
+    [null, ['Duplicate'], 'duplicate label'],
+    [null, [' WONTFIX '], 'wontfix label'],
+    [null, ['Invalid', '? - Needs Triage'], 'invalid label'],
+  ]) {
+    const f = fixture();
+    Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
+    f.api.closing = () => closing(page([{...issue(), state: stateReason ? 'CLOSED' : 'OPEN', stateReason,
+      labels: page(labels.map(name => ({name})))}]));
+    await f.run('invalid_issue');
+    assert.deepEqual(f.clients, []);
+    assert.deepEqual(f.requests('getContent'), []);
+    const body = f.written('createComment');
+    assert.match(body, /🔴 Issue Roadmap check/);
+    assert.match(body, /canonical issue.*closing keyword.*re-triage/);
+    assert.ok(body.includes(`Invalid link (${reason})`));
+    assert.doesNotMatch(body, /Not set|Please set|Current target branch version/);
+  }
+});
+
+test('custom labels replace the defaults and match in configured order across all pages', async () => {
+  const f = fixture();
+  f.env.INVALID_ISSUE_LABELS = " Won't Fix, status: duplicate\r\nneeds review\n STATUS: DUPLICATE ";
+  f.pr.base.ref = 'release/26.12';
+  f.pr.body = 'Closes #9';
+  f.api.closing = () => closing(page([
+    {...issue(), labels: page([{name: 'invalid'}])},
+    {...issue(8), labels: page([{name: 'Status: Duplicate'}], 'next')},
+  ]));
+  f.api.labels = () => ({node: {id: 'I8', labels: page([{name: " WON'T FIX "}])}});
+  f.api.resolveIssue = () => resolved({...issue(9), labels: page([{name: 'Needs Review'}])});
+  f.api.projects = () => projects(['I7', page([item('26.12')])]);
+  await f.run('invalid_issue');
+  assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7']);
+  const body = f.written('createComment');
+  assert.ok(body.includes('Fix issue 8 | Invalid link (won&#x27;t fix label)'));
+  assert.ok(body.includes('Fix issue 9 | Invalid link (needs review label)'));
+});
+
+test('escape configured labels in the sticky comment table', async () => {
+  const f = fixture();
+  const name = 'status: *bad* | <tag> @team';
+  f.env.INVALID_ISSUE_LABELS = name;
+  f.api.closing = () => closing(page([{...issue(), labels: page([{name}])}]));
+  await f.run('invalid_issue');
+  assert.ok(f.written('createComment').includes('Invalid link (status: \\*bad\\* \\| &lt;tag&gt; @\u200bteam label)'));
+});
+
+test('empty label settings skip label reads but still reject negative closure reasons', async () => {
+  for (const value of ['', ' \t\r\n ']) {
+    const f = fixture();
+    f.env.INVALID_ISSUE_LABELS = value;
+    f.pr.base.ref = 'release/26.12';
+    f.pr.body = 'Closes #9';
+    f.api.closing = () => closing(page([
+      {...issue(), labels: page([{name: 'invalid'}], 'next')},
+      {...issue(8), state: 'CLOSED', stateReason: 'DUPLICATE', labels: null},
+    ]));
+    f.api.resolveIssue = () => resolved({...issue(9), state: 'CLOSED', stateReason: 'NOT_PLANNED', labels: undefined});
+    f.api.projects = () => projects(['I7', page([item('26.12')])]);
+    await f.run('invalid_issue');
+    assert.deepEqual(f.requests('labels'), []);
+    assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7']);
+    const body = f.written('createComment');
+    assert.ok(body.includes('Invalid link (closed as duplicate)'));
+    assert.ok(body.includes('Invalid link (closed as not planned)'));
+  }
+});
+
+test('reject malformed label settings before reading the project token', async () => {
+  for (const value of [42, ', ,', 'bad\x00label', 'bad\tlabel', 'bad\u202elabel', 'x'.repeat(51)]) {
+    const f = fixture();
+    Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
+    f.env.INVALID_ISSUE_LABELS = value;
+    await f.run('error');
+    assert.match(f.errors[0], /invalid-issue-labels/);
+    assert.deepEqual(f.requests('closing'), []);
+    assert.deepEqual(f.clients, []);
+  }
+});
+
+test('triage alone and completed backports still require a Roadmap', async () => {
+  for (const ref of ['main', 'release/26.12']) {
+    const f = fixture();
+    f.pr.base.ref = ref;
+    f.pr.body = 'Fixes #9';
+    const triage = {...issue(), labels: page([{name: '? - Needs Triage'}])};
+    const completed = {...issue(9), state: 'CLOSED', stateReason: 'COMPLETED'};
+    f.api.closing = () => closing(page(ref === 'main' ? [triage, completed] : [triage]));
+    f.api.resolveIssue = () => resolved(completed);
+    f.api.projects = () => projects(['I7', page([item('26.12')])], ['I9', page([])]);
+    await f.run('missing');
+    assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7', 'I9']);
+    assert.match(f.written('createComment'), /Fix issue 9 \| Not set/);
+  }
+});
+
+test('mixed links show both problems and reserve version suggestions for valid issues', async () => {
+  for (const roadmap of [null, '26.10']) {
+    const f = fixture();
+    f.pr.base.ref = 'release/26.12';
+    f.pr.body = 'Closes #9';
+    f.api.resolveIssue = () => resolved({...issue(9), state: 'CLOSED', stateReason: 'DUPLICATE'});
+    f.api.projects = () => projects(['I7', page([item(roadmap)])]);
+    const content = Buffer.from('<project><version>26.12</version></project>').toString('base64');
+    f.api.getContent = () => ({type: 'file', encoding: 'base64', content});
+    await f.run('invalid_issue');
+    assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7']);
+    const body = f.written('createComment');
+    assert.ok(body.includes(`Fix issue 7 | ${roadmap || 'Not set'} | 26.12 |`));
+    assert.ok(body.includes('Fix issue 9 | Invalid link (closed as duplicate) | — |'));
+    assert.equal(body.includes('Please set'), !roadmap);
+    assert.equal(f.errors[0].includes('need a Roadmap'), !roadmap);
+  }
+});
+
+test('paginate labels independently after merging and deduplicating native and body issues', async () => {
+  const f = fixture();
+  f.pr.base.ref = 'release/26.12';
+  f.pr.body = 'Fixes #7, closes #9, resolves #9';
+  const first = page([{name: '? - Needs Triage'}], 'next');
+  f.api.closing = () => closing(page([{...issue(), labels: first}]));
+  f.api.resolveIssue = () => resolved({...issue(9), labels: first});
+  f.api.labels = ({variables: {id}}) => ({node: {id, labels: page([{name: id === 'I9' ? 'Invalid' : 'bug'}])}});
+  f.api.projects = () => projects(['I7', page([item('26.12')])]);
+  f.api.listComments = () => [comment()];
+  await f.run('invalid_issue');
+  assert.deepEqual(f.requests('labels').map(r => r.variables),
+    [{id: 'I7', cursor: 'next'}, {id: 'I9', cursor: 'next'}]);
+  assert.deepEqual(f.requests('projects')[0].variables.ids, ['I7']);
+  assert.match(f.written(), /Fix issue 9 \| Invalid link \(invalid label\)/);
+});
+
+test('fail closed on missing or malformed issue states and label pages', async () => {
+  for (const change of [
+    {state: undefined}, {state: 'UNKNOWN'}, {stateReason: undefined}, {stateReason: 42},
+    {state: 'CLOSED', stateReason: 'UNKNOWN'}, {labels: null}, {labels: {nodes: []}},
+    {labels: page([null])}, {labels: page([{}])}, {labels: page([{name: ' '}])}, {labels: page([], 'next')},
+  ]) {
+    const f = fixture();
+    f.api.closing = () => closing(page([{...issue(), ...change}]));
+    await f.run('error');
+    assert.deepEqual(f.clients, []);
+    assert.deepEqual(f.requests('createComment'), []);
+  }
+});
+
+test('fail closed on broken label pagination even after finding an invalid label', async () => {
+  const first = page([{name: 'duplicate'}], 'next');
+  for (const response of [
+    {node: null}, {node: {id: 'I8', labels: page([{name: 'bug'}])}}, {node: {id: 'I7', labels: first}},
+    {node: {id: 'I7', labels: page([])}}, {node: {id: 'I7', labels: page([{name: null}])}},
+    {node: {id: 'I7', labels: page([{name: 'bug'}])}, errors: [{message: 'Access denied'}]},
+  ]) {
+    const f = fixture();
+    f.api.closing = () => closing(page([{...issue(), labels: first}]));
+    f.api.labels = () => response;
+    await f.run('error');
+    assert.equal(f.requests('labels').length, 1);
+    assert.deepEqual(f.clients, []);
   }
 });
 
@@ -865,6 +1051,8 @@ test('non-default branch fails closed on issue lookup errors, invalid payloads, 
     null, {}, {repository: null}, {repository: {}},
     {repository: {issueOrPullRequest: {__typename: 'Unknown'}}},
     resolved({...issue(7), url: 'https://evil.example/issues/7'}),
+    {...resolved({...issue(7), labels: null}),
+      errors: [{type: 'NOT_FOUND', path: ['repository', 'issueOrPullRequest', 'labels']}]},
     {repository: null, errors: [{type: 'FORBIDDEN', message: 'Forbidden'}]},
     {repository: null, errors: [{type: 'NOT_FOUND', message: 'Missing'}, {type: 'FORBIDDEN', message: 'Denied'}]},
   ]) {
