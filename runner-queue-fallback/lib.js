@@ -31,8 +31,9 @@ function save(active) {
   fs.appendFileSync(process.env.GITHUB_STATE, `active=${JSON.stringify(active)}\n`);
 }
 
-function fail(error) {
-  const message = String(error.message).replaceAll('%', '%25')
+function fail(error, workerRunUrl) {
+  const detail = workerRunUrl ? `${error.message}; worker run: ${workerRunUrl}` : String(error.message);
+  const message = detail.replaceAll('%', '%25')
     .replaceAll('\r', '%0D').replaceAll('\n', '%0A');
   console.error(`::error::${message}`);
   process.exitCode = 1;
@@ -52,8 +53,8 @@ function client({conditionalPolling = false} = {}) {
       (path.startsWith('/commits/') || /^\/actions\/runs\/\d+(?:\/attempts\/\d+\/jobs\?[^#]+)?$/.test(path));
     const previous = poll ? snapshots.get(path) : undefined;
     const retrySafe = method === 'GET' || path.endsWith('/cancel');
-    const deadlineError = () => Object.assign(
-      new Error(`GitHub ${method} ${path}: request deadline exhausted; no further API retry`),
+    const deadlineError = (detail = '') => Object.assign(
+      new Error(`GitHub ${method} ${path}: request deadline exhausted; no further API retry${detail}`),
       {code: 'API_DEADLINE'});
     // Do not retry dispatch POSTs: an ambiguous response may already have created a run.
     for (let attempt = 0; ; attempt++) {
@@ -124,7 +125,9 @@ function client({conditionalPolling = false} = {}) {
           : rateLimited ? 30000 : (attempt + 1) * 5000;
       const transient = rateLimited || response.status === 408 || response.status >= 500;
       if (retrySafe && transient && attempt < 2 && Number.isFinite(wait) && wait <= 60000) {
-        if (Date.now() + Math.max(1000, wait) > deadline) throw deadlineError();
+        if (Date.now() + Math.max(1000, wait) > deadline) {
+          throw deadlineError(` (HTTP ${response.status}; retry would exceed deadline)`);
+        }
         console.log(`GitHub ${method} ${path}: HTTP ${response.status}; retrying in ${Math.max(1, Math.ceil(wait / 1000))}s`);
         await sleep(Math.max(1000, wait));
         continue;
@@ -241,11 +244,11 @@ async function parentActive(api, id, attempt, startupDeadline = 0, requestDeadli
   }
   const expected = {id: Number(id), run_attempt: Number(attempt), status: 'in_progress', conclusion: null};
   const startedAt = Date.now();
-  const budget = Math.max(0, startupDeadline - startedAt);
+  const pollDeadline = Math.min(startupDeadline || Infinity, requestDeadline);
+  const budget = Number.isFinite(pollDeadline) ? Math.max(0, pollDeadline - startedAt) : 0;
   let lastObservation = 'no response';
   let waited = false;
   while (true) {
-    const pollDeadline = Math.min(startupDeadline || Infinity, requestDeadline);
     let parent;
     try {
       parent = await api(`/actions/runs/${id}`, 'GET', undefined, pollDeadline);
@@ -327,9 +330,11 @@ function acquired(job) {
 }
 
 async function snapshot(api, active, metadataDeadline = 0, requestDeadline = Infinity) {
-  const pending = message => {
-    if (Date.now() < metadataDeadline) return {metadataPending: message};
-    throw new Error(`Child ${active.id}: ${message}`);
+  const pending = (message, startupDelay) => {
+    if (Date.now() < metadataDeadline) return {metadataPending: message, startupDelay};
+    const error = new Error(`Child ${active.id}: ${message}`);
+    if (metadataDeadline) Object.assign(error, {code: 'WORKER_METADATA_TIMEOUT', startupDelay});
+    throw error;
   };
   let run;
   try {
@@ -345,6 +350,8 @@ async function snapshot(api, active, metadataDeadline = 0, requestDeadline = Inf
   const mismatches = Object.entries(expected)
     .filter(([key, value]) => run[key] !== value)
     .map(([field, value]) => ({field, expected: value, actual: run[field] ?? null}));
+  const queuedAtStartup = metadataDeadline > 0 && run.id === active.id &&
+    run.status === 'queued' && run.conclusion === null;
   if (mismatches.length) {
     const headOnly = mismatches.length === 1 && mismatches[0].field === 'head_sha' &&
       typeof run.head_sha === 'string' && /^[a-f0-9]{40}$/.test(run.head_sha);
@@ -355,16 +362,28 @@ async function snapshot(api, active, metadataDeadline = 0, requestDeadline = Inf
         observedHeadSha: run.head_sha,
       };
     }
-    return pending(`identity mismatch: ${JSON.stringify(mismatches)}`);
+    // Before run-name is populated, GitHub can show the workflow name in both fields.
+    const defaultTitle = queuedAtStartup && mismatches.length === 1 && mismatches[0].field === 'display_title' &&
+      typeof run.name === 'string' && run.name.trim() && !/^runner-\d+-\d+-/.test(run.name) &&
+      run.display_title === run.name;
+    return pending(`identity mismatch: ${JSON.stringify(mismatches)}`,
+      defaultTitle ? 'with the workflow name instead of the request ID' : undefined);
   }
   let data;
   try {
     data = await api(`/actions/runs/${active.id}/attempts/1/jobs?per_page=100`, 'GET', undefined, requestDeadline);
   } catch (error) {
     if (error.status === 404) return pending(error.message);
+    // The run identity has already matched, even if the jobs read is too late.
+    if (metadataDeadline && error.code === 'API_DEADLINE') {
+      error.childObservation = `run ${run.status}/${String(run.conclusion)}; worker job lookup incomplete`;
+    }
     throw error;
   }
-  if (!data.jobs.length) return pending('worker job is not visible in the GitHub API');
+  if (!data.jobs.length) {
+    const empty = queuedAtStartup && Array.isArray(data.jobs) && data.total_count === 0;
+    return pending('worker job is not visible in the GitHub API', empty ? 'with no jobs visible' : undefined);
+  }
   if (data.total_count > 1 || data.jobs.some(job => job.name !== 'worker')) {
     throw new Error('Child workflow must contain exactly one job named worker, without a matrix');
   }
@@ -476,7 +495,7 @@ async function cancel(api, id, queuedWorker = null, requestDeadline = Infinity) 
     await sleep(Math.min(5000, remaining));
   }
   throw new Error(`Cancellation unconfirmed for child ${id} after ${Math.round((Date.now() - startedAt) / 1000)}s` +
-    ` (${Math.max(0, deadline - startedAt) / 1000}s confirmation window); no further dispatch is allowed` +
+    ` (${Math.max(0, deadline - startedAt) / 1000}s confirmation window); do not retry while cleanup is unconfirmed` +
     (lastObservation ? `; last observation: ${lastObservation}` : ''));
 }
 

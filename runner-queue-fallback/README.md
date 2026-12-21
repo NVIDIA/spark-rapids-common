@@ -309,11 +309,21 @@ and policies are unaffected.
   blocks dispatch or workload execution.
 - A newly dispatched child gets a two-minute startup window for run identity and
   job metadata to become visible. The first check waits fifteen seconds, counted within
-  that window; pending metadata is then checked every five seconds. Temporary child/job
-  HTTP 404 responses are retried only during startup. Identity must match exactly
-  before accepting any result; later identity changes fail immediately. Expiry
-  reports the last API error or expected/actual fields and cleans up, without
-  dispatching another worker. In-flight requests can extend the observation window.
+  that window; pending metadata is then checked every five seconds. Near the deadline,
+  the coordinator shortens the wait to leave time for verification reads. Temporary
+  child/job HTTP 404 responses are retried only during startup. Identity must match
+  exactly before accepting any result; later identity changes fail immediately.
+  If startup or run/job synchronization times out, the coordinator reports the last
+  worker observation and attempts cleanup without dispatching another worker.
+- If a queued run still shows the workflow name instead of the request ID, or the
+  jobs API lists zero jobs, the startup error points to a possible GitHub Actions
+  delay. This is not evidence of a test failure or a runner shortage. A delayed
+  worker can still start. Wait for both runs to finish, check cleanup and verify
+  that the worker did not run the workload. If the approved source is still current,
+  use **Re-run failed jobs** on the parent workflow, never on the child. If cleanup
+  or execution is uncertain, share the worker link with the CI team before retrying.
+  If the workflow name persists across attempts, check that the worker's `run-name`
+  uses `inputs.request-id` as shown above.
 - Normal errors clean up immediately. A JavaScript post action also cancels the
   active child on parent cancellation. The child's startup guard rejects stale
   source, a completed parent or a rerun. Abrupt coordinator runner loss or GitHub
