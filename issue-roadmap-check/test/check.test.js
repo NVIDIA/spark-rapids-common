@@ -441,10 +441,53 @@ test('find sticky comment across pages and leave an identical body unchanged', a
   }
 });
 
-test('revalidate open state and SHA before writing a comment', async () => {
-  for (const change of [{head: {sha: 'c'.repeat(40)}}, {state: 'closed'}]) {
-    const f = fixture();
-    f.api.get = () => f.requests('get').length >= 2 ? {...f.pr, ...change} : f.pr;
+function fixtureWithPullChange(change) {
+  const f = fixture();
+  f.api.get = () => {
+    if (f.requests('get').length === 1) return f.pr;
+    if (change === null) throw http(404);
+    return {...f.pr, ...change};
+  };
+  return f;
+}
+
+test('a head-only push still allows creating and updating the sticky comment', async () => {
+  const push = {head: {sha: 'c'.repeat(40)}};
+  const missing = fixtureWithPullChange(push);
+  await missing.run('missing');
+  assert.match(missing.written('createComment'), /🔴/);
+
+  const passing = fixtureWithPullChange(push);
+  passing.api.listComments = () => [comment()];
+  passing.api.projects = () => projects(['I7', page([item('26.12')])]);
+  await passing.run('passed');
+  assert.match(passing.written(), /🟢/);
+});
+
+test('skip a stale no-issues update when the PR is retargeted', async () => {
+  const f = fixtureWithPullChange({base: {sha: base, ref: 'release/26.12'}});
+  f.pr.body = 'Fixes #7';
+  f.api.listComments = () => [comment()];
+  f.api.closing = () => closing(page([]));
+  await f.run('skipped');
+  assert.deepEqual(f.requests('updateComment'), []);
+});
+
+test('ordinary title edits and manual checks on [bot] titles still allow publication', async () => {
+  const renamed = fixtureWithPullChange({title: 'Updated title'});
+  await renamed.run('missing');
+  assert.match(renamed.written('createComment'), /🔴/);
+
+  const manual = fixtureWithPullChange({title: 'Updated [bot]'});
+  manual.context.eventName = 'workflow_dispatch';
+  manual.env.PR_NUMBER = '123';
+  await manual.run('missing');
+  assert.match(manual.written('createComment'), /🔴/);
+});
+
+test('revalidate the PR body, title eligibility and open state before writing a comment', async () => {
+  for (const change of [{body: 'Fixes #8'}, {title: 'Updated [BoT]'}, {state: 'closed'}, null]) {
+    const f = fixtureWithPullChange(change);
     await f.run('skipped');
     assert.deepEqual(f.requests('createComment'), []);
     assert.deepEqual(f.requests('updateComment'), []);

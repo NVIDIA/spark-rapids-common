@@ -60,7 +60,7 @@ result. The action omits the column if the runner lacks `python3` to parse
 | `passed` | Success | Every eligible closing issue has a Roadmap. |
 | `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
 | `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
-| `skipped` | Success | The event is ineligible, the PR is absent or closed, or the head changed during the check. |
+| `skipped` | Success | The event is ineligible, the PR is missing or closed, the base branch or body changed before a comment write, or an automatic run found `[bot]` in the title. |
 | `error` | Failed | A required check failed, for example because of permissions or incomplete API data. |
 
 ## Caller workflow

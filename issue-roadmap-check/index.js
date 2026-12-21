@@ -497,15 +497,19 @@ async function resolvePull(github, context, options) {
   const [owner, repoName] = repository.split('/');
   const repo = {owner, repo: repoName};
   configureRequests(github);
+  const isEligible = pr => pr !== null && (eventName === 'workflow_dispatch' || !/\[bot\]/i.test(pr.title));
   const pull = await openPull(github, repo, number);
-  if (!pull || (eventName === 'pull_request_target' && /\[bot\]/i.test(pull.title))) return null;
+  if (!isEligible(pull)) return null;
 
-  const sha = pull.head.sha;
   const workflow = nonempty(context.workflow) ? context.workflow : null;
   const runUrl = positive(context.runId) ? `https://github.com/${repository}/actions/runs/${context.runId}` : null;
   return {
-    github, repo, repository, number, pull, sha, eventName, payload, suggestVersion, workflow, runUrl,
-    stillCurrent: async () => (await openPull(github, repo, number))?.head.sha === sha,
+    github, repo, repository, number, pull, eventName, payload, suggestVersion, workflow, runUrl,
+    async stillCurrent() {
+      // The default workflow does not start a replacement run for a push.
+      const current = await openPull(github, repo, number);
+      return isEligible(current) && current.base.ref === pull.base.ref && current.body === pull.body;
+    },
   };
 }
 
@@ -553,7 +557,7 @@ async function syncStickyComment(pr, comment, {issues, roadmaps, missing}) {
 }
 
 async function run({github, getOctokit, context, core, options, wait = sleep}) {
-  // 1. Resolve the event to an eligible open PR and pin its head SHA.
+  // 1. Resolve the event to an eligible open PR.
   const pr = await resolvePull(github, context, options);
   if (!pr) return 'skipped';
 
