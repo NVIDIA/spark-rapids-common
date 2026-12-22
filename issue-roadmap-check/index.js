@@ -46,6 +46,7 @@ function optionsFromEnv(env) {
     get projectToken() { return env.PROJECT_TOKEN; },
     projectUrl: env.PROJECT_URL ?? 'https://github.com/orgs/NVIDIA/projects/4',
     invalidIssueLabels: env.INVALID_ISSUE_LABELS ?? 'duplicate,wontfix,invalid',
+    missingRoadmapLabel: env.MISSING_ROADMAP_LABEL ?? '',
     suggestVersion: env.SUGGEST_VERSION ?? 'true',
     prNumber: env.PR_NUMBER,
   };
@@ -115,6 +116,14 @@ function parseInvalidIssueLabels(value) {
   ensure(names.length && names.every(name => [...name].length <= 50 && !/[\p{Cc}\p{Bidi_Control}]/u.test(name)),
     'Expected label names of 1 to 50 characters without control characters in invalid-issue-labels.');
   return [...new Set(names.map(name => name.toLowerCase()))];
+}
+
+function parseMissingRoadmapLabel(value) {
+  ensure(typeof value === 'string', 'Expected a string for missing-roadmap-label.');
+  const name = value.trim();
+  ensure([...name].length <= 50 && !/[\r\n\p{Cc}\p{Bidi_Control}]/u.test(name),
+    'Expected a label name of 1 to 50 characters without control characters in missing-roadmap-label.');
+  return name || null;
 }
 
 function eventNumber({eventName, payload}, options) {
@@ -624,10 +633,12 @@ async function resolvePull(github, context, options) {
   return {
     github, repo, repository, number, pull, eventName, payload, suggestVersion, workflow, runUrl,
     invalidIssueLabels, includeLabels: invalidIssueLabels.length > 0,
+    missingRoadmapLabel: parseMissingRoadmapLabel(options.missingRoadmapLabel),
     async stillCurrent() {
       // The default workflow does not start a replacement run for a push.
-      const current = await openPull(github, repo, number);
-      return isEligible(current) && current.base.ref === pull.base.ref && current.body === pull.body;
+      this.revalidatedPull ??= await openPull(github, repo, number);
+      const current = this.revalidatedPull;
+      return isEligible(current) && current.base.ref === pull.base.ref && current.body === pull.body ? current : null;
     },
   };
 }
@@ -677,6 +688,30 @@ async function syncStickyComment(pr, comment, result) {
   return {skipped: false};
 }
 
+function findPrLabel({labels}, target) {
+  ensure(Array.isArray(labels) && labels.every(label => label && typeof label === 'object' && nonempty(label.name)),
+    'Missing or invalid PR labels.');
+  const name = target.toLowerCase();
+  return labels.find(label => label.name.toLowerCase() === name)?.name ?? null;
+}
+
+async function syncMissingRoadmapLabel(pr, missing) {
+  const {github, repo, number, missingRoadmapLabel: label} = pr;
+  if (!label || Boolean(findPrLabel(pr.revalidatedPull ?? pr.pull, label)) === missing) return {skipped: false};
+  const current = await pr.stillCurrent();
+  if (!current) return {skipped: true};
+  const existing = findPrLabel(current, label);
+  if (missing && !existing) await github.rest.issues.addLabels({...repo, issue_number: number, labels: [label]});
+  if (!missing && existing) {
+    try {
+      await github.rest.issues.removeLabel({...repo, issue_number: number, name: existing});
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  return {skipped: false};
+}
+
 function reportResult(core, {issues, invalid, missing}) {
   const failures = [];
   if (invalid.size) failures.push('Invalid closing issue links. See the PR comment for details.');
@@ -704,8 +739,10 @@ async function run({github, getOctokit, context, core, options, wait = sleep}) {
   const result = {issues, invalid, roadmaps, missing};
 
   // 4. Sync the sticky comment before reporting link and Roadmap failures.
+  if (pr.missingRoadmapLabel) findPrLabel(pr.pull, pr.missingRoadmapLabel);
   const synced = await syncStickyComment(pr, comment, result);
   if (synced.skipped) return 'skipped';
+  if ((await syncMissingRoadmapLabel(pr, result.missing)).skipped) return 'skipped';
   return reportResult(core, result);
 }
 

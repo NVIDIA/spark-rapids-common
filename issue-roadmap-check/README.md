@@ -59,6 +59,7 @@ write access. If you lack write access, ask a maintainer to rerun the check.
 | `project-token` | Required | Use a separate read-only secret such as `PROJECT_READ_TOKEN` with access to the project and eligible issues. |
 | `project-url` | `https://github.com/orgs/NVIDIA/projects/4` | GitHub.com organization or user project URL. |
 | `invalid-issue-labels` | `duplicate,wontfix,invalid` | Replace the default list with comma- or newline-separated label names. |
+| `missing-roadmap-label` | Empty | Optional PR label for missing Roadmaps. |
 | `suggest-version` | `true` | Set to `false` to omit the optional `Current target branch version` column. |
 | `pr-number` | Empty | Required for manual runs. Supply a positive decimal PR number without spaces or leading zeros. |
 
@@ -67,6 +68,11 @@ and are limited to 50 characters each. The action trims names, ignores case,
 and removes duplicates. The comment shows the first match in configured order.
 Set `invalid-issue-labels` to `''` or whitespace to skip label queries.
 The action still checks closure reasons.
+
+Leave `missing-roadmap-label` empty to disable PR labeling. With the existing
+`pull-requests: write` permission, the action adds the label if any valid closing
+issue lacks a Roadmap, even alongside invalid links, and removes it otherwise.
+We recommend creating the label in the target repository first.
 
 When enabled, the target branch version comes from the direct project version
 in `pom.xml` at `base.sha`. For `NVIDIA/cudf-spark` targeting `gh-pages`, it

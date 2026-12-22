@@ -29,6 +29,10 @@ inputs:
     description: Comma- or newline-separated labels that invalidate closing links. Set to '' to ignore labels.
     required: false
     default: 'duplicate,wontfix,invalid'
+  missing-roadmap-label:
+    description: Optional PR label added when a valid closing issue lacks a Roadmap and removed otherwise.
+    required: false
+    default: ''
   suggest-version:
     description: Show the target branch version when available
     required: false
@@ -52,6 +56,7 @@ runs:
         PROJECT_TOKEN: ${{ inputs.project-token }}
         PROJECT_URL: ${{ inputs.project-url }}
         INVALID_ISSUE_LABELS: ${{ inputs.invalid-issue-labels }}
+        MISSING_ROADMAP_LABEL: ${{ inputs.missing-roadmap-label }}
         SUGGEST_VERSION: ${{ inputs.suggest-version }}
         PR_NUMBER: ${{ inputs.pr-number }}
       with:

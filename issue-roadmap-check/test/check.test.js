@@ -96,6 +96,8 @@ function fixture() {
     getContent: () => { throw http(404); },
     createComment: () => comment(),
     updateComment: () => ({}),
+    addLabels: () => [],
+    removeLabel: () => [],
   };
 
   // Model Octokit's request hook before response unwrapping, including Link pages.
@@ -121,7 +123,8 @@ function fixture() {
       rest: {
         pulls: {get: rest('get')},
         issues: {listComments: rest('listComments'), createComment: rest('createComment', 'POST'),
-          updateComment: rest('updateComment', 'PATCH')},
+          updateComment: rest('updateComment', 'PATCH'), addLabels: rest('addLabels', 'POST'),
+          removeLabel: rest('removeLabel', 'DELETE')},
         repos: {getContent: rest('getContent')},
       },
       paginate: {
@@ -181,7 +184,9 @@ function fixture() {
         assert.equal(vars.owner + '/' + vars.repo, repo);
         if (name === 'closing') assert.equal(vars.number, 123);
         if (name === 'get') assert.equal(vars.pull_number, 123);
-        if (name === 'listComments' || name === 'createComment') assert.equal(vars.issue_number, 123);
+        if (['listComments', 'createComment', 'addLabels', 'removeLabel'].includes(name)) {
+          assert.equal(vars.issue_number, 123);
+        }
         if (name === 'updateComment') assert.equal(vars.comment_id, 42);
         if (name.startsWith('list')) assert.equal(vars.per_page, 100);
       }
@@ -672,6 +677,77 @@ function fixtureWithPullChange(change) {
   };
   return f;
 }
+
+test('missing-roadmap-label is optional and validated after PR eligibility', async () => {
+  const action = readFileSync(join(__dirname, '..', 'action.yml'), 'utf8');
+  assert.match(action, /missing-roadmap-label:\s+description: .+\s+required: false\s+default: ''/);
+  assert.ok(action.includes('MISSING_ROADMAP_LABEL: ${{ inputs.missing-roadmap-label }}'));
+  const unread = {get() { throw new Error('Unexpected label or token access'); }};
+  for (const [value, result] of [
+    [undefined, 'missing'], ['', 'missing'], [' \r\n ', 'missing'], ['bad\nlabel', 'skipped'],
+    [42, 'error'], ['bad\nlabel', 'error'], ['bad\x00label', 'error'], ['bad\u202elabel', 'error'], ['😀'.repeat(51), 'error'],
+  ]) {
+    const f = fixture();
+    f.env.MISSING_ROADMAP_LABEL = value;
+    if (result === 'skipped') f.pr.title = '[bot] Update';
+    if (result === 'error') Object.defineProperty(f.env, 'PROJECT_TOKEN', unread);
+    Object.defineProperty(f.pr, 'labels', unread);
+    await f.run(result);
+    if (result === 'error') assert.match(f.errors[0], /missing-roadmap-label/);
+    assert.deepEqual([...f.requests('addLabels'), ...f.requests('removeLabel')], []);
+  }
+});
+
+test('sync the PR label only for missing Roadmaps, including mixed failures', async () => {
+  const invalid = {...issue(8), labels: page([{name: 'invalid'}])};
+  for (const [result, issues, missing] of [
+    ['missing', [issue()], true], ['invalid_issue', [issue(), invalid], true],
+    ['passed', [issue()], false], ['no_issues', [], false], ['invalid_issue', [invalid], false],
+  ]) {
+    for (const present of [false, true]) {
+      const f = fixture();
+      f.env.MISSING_ROADMAP_LABEL = ' Needs Roadmap ';
+      f.pr.labels = [{name: present ? 'needs ROADMAP' : 'other'}];
+      f.api.closing = () => closing(page(issues));
+      f.api.projects = () => projects(['I7', page([item(missing ? null : '26.12')])]);
+      await f.run(result);
+      assert.deepEqual(f.requests('addLabels').map(r => r.labels), missing && !present ? [['Needs Roadmap']] : []);
+      assert.deepEqual(f.requests('removeLabel').map(r => r.name), !missing && present ? ['needs ROADMAP'] : []);
+      assert.equal(f.requests('get').length, missing || present || result === 'invalid_issue' ? 2 : 1);
+    }
+  }
+});
+
+test('recheck live PR labels and skip stale writes', async () => {
+  for (const [change, result] of [
+    [{base: {ref: 'release/26.12'}}, 'skipped'], [{body: 'Fixes #8'}, 'skipped'],
+    [{labels: undefined}, 'error'], [{labels: [null]}, 'error'], [{labels: [{name: ' '}]}, 'error'],
+    [{labels: [{name: 'Needs-Roadmap'}]}, 'missing'],
+  ]) {
+    const f = fixtureWithPullChange(change);
+    f.env.MISSING_ROADMAP_LABEL = 'needs-roadmap';
+    f.pr.labels = [];
+    await f.run(result);
+    if (result === 'error') assert.deepEqual(f.errors, ['Missing or invalid PR labels.']);
+    assert.deepEqual([...f.requests('addLabels'), ...f.requests('removeLabel')], []);
+  }
+});
+
+test('stop on earlier failures and ignore only a 404 on label removal', async () => {
+  for (const [method, status, result] of [
+    ['removeLabel', 404, 'no_issues'], ['removeLabel', 500, 'error'], ['addLabels', 403, 'error'],
+    ['addLabels', 404, 'error'], ['projects', 403, 'error'], ['createComment', 403, 'error'],
+  ]) {
+    const f = fixture();
+    f.env.MISSING_ROADMAP_LABEL = 'needs-roadmap';
+    f.pr.labels = method === 'removeLabel' ? [{name: 'needs-roadmap'}] : [];
+    if (method === 'removeLabel') f.api.closing = () => closing(page([]));
+    f.api[method] = () => { throw http(status); };
+    await f.run(result);
+    assert.equal(f.requests(method).length, 1);
+    assert.equal(f.requests('addLabels').length, method === 'addLabels' ? 1 : 0);
+  }
+});
 
 test('a head-only push still allows creating and updating the sticky comment', async () => {
   const push = {head: {sha: 'c'.repeat(40)}};
