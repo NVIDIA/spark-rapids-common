@@ -469,7 +469,7 @@ test('mixed links show both problems and reserve version suggestions for valid i
 test('paginate labels independently after merging and deduplicating native and body issues', async () => {
   const f = fixture();
   f.pr.base.ref = 'release/26.12';
-  f.pr.body = 'Fixes #7, closes #9, resolves #9';
+  f.pr.body = 'Fixes #7. Closes #9. Resolves #9';
   const first = page([{name: '? - Needs Triage'}], 'next');
   f.api.closing = () => closing(page([{...issue(), labels: first}]));
   f.api.resolveIssue = () => resolved({...issue(9), labels: first});
@@ -931,7 +931,7 @@ test('both base branches skip cross-repository issues without lookups, retries o
     const f = fixture();
     Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
     f.pr.base.ref = ref;
-    f.pr.body = 'Fixes NVIDIA/cudf-spark-tools#7, Closes https://github.com/other/cudf-spark/issues/8';
+    f.pr.body = 'Fixes NVIDIA/cudf-spark-tools#7. Closes https://github.com/other/cudf-spark/issues/8';
     f.api.closing = () => closing(page([issue(9, 'other/repo')]));
     await f.run('no_issues');
     assert.deepEqual(f.clients, []);
@@ -956,7 +956,7 @@ test('non-default branch merges same-repository native links and distinct PR bod
   const f = fixture();
   f.pr.base.ref = 'branch-26.06';
   f.pr.body = [
-    'Fixes #7, fixes: #8',
+    'Fixes #7. Fixes: #8',
     'CLOSES:nvidia/CUDF-SPARK#9',
     'Resolved https://github.com/nvidia/cudf-spark/issues/10/',
     'Fixes https://github.com/NVIDIA/cudf-spark/issues/8.',
@@ -992,14 +992,14 @@ test('non-default branch strips Markdown code and comments and ignores non-closi
     'Closes #4',
     '~~~',
     'Inline `Fixes #5` and double ``Resolves ` #6``, plus Fixes `something` #7 and Fixes <!-- note --> #8.',
-    'Non-closing: hot-fix #9, path/fix #10, Fixes #011, Fixes #12abc, This fixes a bug in #13.',
-    'Bad URLs: Fixes https://github.com/NVIDIA/cudf-spark/pull/14, ' +
-      'Fixes https://github.com/NVIDIA/cudf-spark/issues/15#issuecomment-1, ' +
-      'Fixes https://github.com/NVIDIA/cudf-spark/issues/16/timeline, ' +
-      'Fixes NVIDIA/..#17, Fixes #2147483648, Fixes http://github.com/NVIDIA/cudf-spark/issues/18.',
+    'hot-fix #9. path/fix #10. Fixes #011. Fixes #12abc. This fixes a bug in #13.',
+    'Fixes https://github.com/NVIDIA/cudf-spark/pull/14',
+    'Fixes https://github.com/NVIDIA/cudf-spark/issues/15#issuecomment-1',
+    'Fixes https://github.com/NVIDIA/cudf-spark/issues/16/timeline',
+    'Fixes NVIDIA/..#17. Fixes #2147483648. Fixes http://github.com/NVIDIA/cudf-spark/issues/18.',
     'Paragraph with stray ` backtick.',
     '',
-    '`code` closes #21 and trailing ` does not hide (fixes #22).',
+    '`code`. Closes #21 and trailing ` does not hide (fixes #22).',
     '',
     'Later `code` does not swallow earlier paragraphs.',
     '```',
@@ -1011,12 +1011,65 @@ test('non-default branch strips Markdown code and comments and ignores non-closi
   assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), [21, 22]);
 });
 
+async function assertBodyReferences(body, expected, result = 'passed') {
+  const f = fixture();
+  f.pr.base.ref = 'release/26.12';
+  f.pr.body = body;
+  f.api.closing = () => closing(page([]));
+  const items = result === 'missing' ? [] : [item('26.12')];
+  f.api.projects = ({variables: {ids}}) => projects(...ids.map(id => [id, page(items)]));
+  await f.run(expected.length ? result : 'no_issues');
+  assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), expected);
+}
+
+test('inline code and comments cannot join keywords to references or start new clauses', async () => {
+  await assertBodyReferences('Literal `<!--` marker.\n\nFixes #7', [7], 'missing');
+  await assertBodyReferences('Text <!-- note\nFixes #7 --> and `code\nFixes #9`. Closes #8', [8]);
+  await assertBodyReferences('Example <!-- literal\n\n```html\n-->\nFixes #7\n```\n\n<!-- note -->\nFixes #8', [8]);
+  await assertBodyReferences('<!-- stray ` Fixes #1 --> Fixes #2\n<!--\n\nFixes #3\n--> Closes #4', [2, 4]);
+  await assertBodyReferences('Literal \\` backtick, then `Fixes #99`. `Example. Fixes #100`', []);
+  await assertBodyReferences('Fixes `something` #7\nFixes <!-- note --> #8\nThis PR does not `actually` fix #9.', []);
+});
+
+test('ignore closed fences in lists, indented blocks and blockquotes', async () => {
+  await assertBodyReferences('- ```text\n  Fixes #7\n  ```\n\nFixes #8', [8]);
+  for (const [start, indent] of [
+    ['- ', '  '], ['* ', '  '], ['+ ', '  '], ['10. ', '    '], ['1) ', '   '],
+    ['  ', '  '], ['    ', '    '], ['> ', '> '], ['- > ', '  > '],
+  ]) {
+    for (const fence of ['```', '~~~']) {
+      await assertBodyReferences(`${start}${fence}text\n\n${indent}Fixes #7\n${indent}${fence}\n\nFixes #8`, [8]);
+    }
+  }
+  await assertBodyReferences('- ```inline``` Fixes #12\nFixes #13', [13]);
+});
+
+test('accept closing references at clause boundaries on non-default branches', async () => {
+  await assertBodyReferences([
+    'Fixes #16756.',
+    'This PR does not fix #16955, where the same bug occurs.',
+    'This stack does not close #15559.',
+    'Fixes #17002. Fixes #17003.',
+    'Follow-up to #17033 (Fixes #17032).',
+    '- Fixes #1',
+    '1. Closes #2',
+    '  2) * Resolves #3',
+    'More [ Fixes #4]. Done! Closes #5; Fixes #6?  Resolves #7',
+  ].join('\n'), [16756, 17002, 17003, 17032, 1, 2, 3, 4, 5, 6, 7]);
+  await assertBodyReferences([
+    'This PR will partially fix #22 and does not yet fully fix #7.',
+    'Adding support for bitwise NOT fixes #8.',
+    '> Fixes #9. Closes #11 (Fixes #12)',
+    'obj.fix #10',
+  ].join('\n'), []);
+});
+
 test('non-default branch ignores PRs, missing issues and issues transferred to another repository', async () => {
   for (const notFoundMode of ['returned', 'thrown']) {
     const f = fixture();
     Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
     f.pr.base.ref = 'branch-26.06';
-    f.pr.body = 'Fixes #10, Closes #11, Resolves #12, Fixes #13';
+    f.pr.body = 'Fixes #10. Closes #11. Resolves #12. Fixes #13';
     f.api.closing = () => closing(page([]), 'main');
     f.api.resolveIssue = ({variables: {number}}) => {
       if (number === 10) return {repository: {issueOrPullRequest: {__typename: 'PullRequest'}}};
@@ -1037,7 +1090,7 @@ test('non-default branch ignores PRs, missing issues and issues transferred to a
 test('non-default branch deduplicates resolved issues by native issue ID', async () => {
   const dup = fixture();
   dup.pr.base.ref = 'branch-26.06';
-  dup.pr.body = 'Fixes #7, Closes #9';
+  dup.pr.body = 'Fixes #7. Closes #9';
   dup.api.closing = () => closing(page([issue(9)]));
   dup.api.resolveIssue = () => resolved(issue(9));
   dup.api.projects = () => projects(['I9', page([item('26.06')])]);

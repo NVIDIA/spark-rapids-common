@@ -23,9 +23,10 @@ It skips cross-repository issues, including issues transferred elsewhere.
 - **Other base branches** — Combine `closingIssuesReferences` with closing
   keywords in the PR body, such as `Fixes #7`, `Closes owner/repo#8`, or
   `Resolves https://github.com/owner/repo/issues/9`. Repository names are
-  matched case-insensitively. Fenced code blocks, inline code, and HTML
-  comments are ignored. More than 20 distinct same-repository references
-  in the body fail the check.
+  matched case-insensitively. Closing keywords count at the start of a line
+  or list item, after `(` or `[`, or after `.`, `;`, `!`, or `?` followed by whitespace.
+  Fenced code blocks, inline code, HTML comments, and blockquotes are ignored.
+  More than 20 distinct same-repository references in the body fail the check.
 
 The same rules apply to every base branch after deduplication.
 

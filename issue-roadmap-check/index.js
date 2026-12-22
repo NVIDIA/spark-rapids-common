@@ -193,88 +193,103 @@ async function closingIssues({github, repo, number, repository, includeLabels}) 
   return {issues, defaultBranch, rawCount: seenIds.size};
 }
 
-function stripFencedCode(text) {
-  const lines = [];
-  let fence = null;
-  for (const line of text.split(/\r\n|\r|\n/)) {
-    if (fence) {
-      if (fence.test(line)) fence = null;
-      continue;
-    }
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (match && (match[1][0] === '~' || !match[2].includes('`'))) {
-      fence = new RegExp(`^ {0,3}${match[1][0]}{${match[1].length},}[ \\t]*$`);
-      continue;
-    }
-    lines.push(line);
-  }
-  return lines.join('\n');
-}
-
-function stripHtmlComments(text) {
-  let out = '';
-  let pos = 0;
-  while (pos < text.length) {
-    const start = text.indexOf('<!--', pos);
-    if (start === -1) return out + text.slice(pos);
-    out += text.slice(pos, start) + '\n';
-    const end = text.indexOf('-->', start + 4);
-    if (end === -1) return out;
-    pos = end + 3;
-  }
-  return out;
-}
-
-function stripInlineCode(text) {
-  return text.split(/\n[ \t]*\n/).map(stripInlineCodeParagraph).join('\n\n');
-}
-
-function stripInlineCodeParagraph(text) {
-  let out = '';
-  let pos = 0;
-  const unmatched = new Set();
-  while (pos < text.length) {
-    const start = text.indexOf('`', pos);
-    if (start === -1) return out + text.slice(pos);
-    out += text.slice(pos, start);
-    let end = start;
-    while (text[end] === '`') end++;
-    const count = end - start;
-    let close = -1;
-    if (!unmatched.has(count)) {
-      for (let i = end; i < text.length; ) {
-        const next = text.indexOf('`', i);
-        if (next === -1) break;
-        let nextEnd = next;
-        while (text[nextEnd] === '`') nextEnd++;
-        if (nextEnd - next === count) { close = nextEnd; break; }
-        i = nextEnd;
-      }
-    }
-    if (close === -1) {
-      unmatched.add(count);
-      out += text.slice(start, end);
-      pos = end;
+function stripInline(text) {
+  // Index the next closing marker once, even for unmatched backtick runs.
+  const markers = [...text.matchAll(/`+|<!--|-->/g)];
+  const ticks = new Map();
+  let commentEnd;
+  for (const marker of markers.toReversed()) {
+    const {0: token, index} = marker;
+    if (token === '-->') {
+      commentEnd = index + 3;
+    } else if (token === '<!--') {
+      marker.end = commentEnd;
     } else {
-      out += '\n';
-      pos = close;
+      let slashes = 0;
+      while (text[index - slashes - 1] === '\\') slashes++;
+      // A backslash can escape an opening backtick, but is literal inside code.
+      marker.end = ticks.get(token.length - slashes % 2);
+      ticks.set(token.length, index + token.length);
     }
   }
-  return out;
+
+  // The first matched span wins. Ignore any markers inside it.
+  const parts = [];
+  let pos = 0;
+  for (const {index, end} of markers) {
+    if (!end || index < pos) continue;
+    parts.push(text.slice(pos, index));
+    pos = end;
+  }
+  parts.push(text.slice(pos));
+  // Keep the text on either side separate without creating a new line.
+  return parts.join('\u0000');
+}
+
+function stripMarkdown(text) {
+  const lines = text.split(/\r\n?|\n/);
+  const paragraphs = [];
+  const paragraph = [];
+  let fence = null;
+
+  function flush() {
+    if (paragraph.length) paragraphs.push(stripInline(paragraph.join('\n')));
+    paragraph.length = 0;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+    if (fence) {
+      const close = /^[ \t>]*(`{3,}|~{3,})$/.exec(line);
+      if (close?.[1].startsWith(fence)) fence = null;
+      continue;
+    }
+
+    const open = /^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)$/s.exec(line);
+    const comment = /^[ \t]*<!--/.exec(line);
+    if (!line) {
+      flush();
+    } else if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+      flush();
+      fence = open[1];
+    } else if (comment) {
+      // Only a block comment can span paragraphs.
+      flush();
+      let rest = line.slice(comment[0].length);
+      while (!rest.includes('-->') && i + 1 < lines.length) rest = lines[++i];
+      const end = rest.indexOf('-->');
+      if (end !== -1) paragraph.push(rest.slice(end + 3));
+    } else {
+      paragraph.push(line);
+    }
+  }
+  flush();
+  return paragraphs.join('\n');
+}
+
+function hasClauseBoundary(line, index, contentStart) {
+  if (index === contentStart) return true;
+  let i = index - 1;
+  while (line[i] === ' ' || line[i] === '\t') i--;
+  return line[i] === '(' || line[i] === '[' || (i < index - 1 && '.;!?'.includes(line[i]));
 }
 
 function parseBodyClosingReferences(body, repository) {
   const numbers = new Set();
   if (typeof body !== 'string' || !body) return numbers;
-  const text = stripInlineCode(stripHtmlComments(stripFencedCode(body)));
-  for (const match of text.matchAll(closingReferencePattern)) {
-    const nameWithOwner = match[1] ?? match[3];
-    if (nameWithOwner && !sameRepository(nameWithOwner, repository)) continue;
-    const number = Number(match[2] ?? match[4]);
-    if (!positive(number) || number > maxGraphqlInt) continue;
-    numbers.add(number);
-    ensure(numbers.size <= maxBodyClosingRefs,
-      `Too many closing issue references in PR body (maximum ${maxBodyClosingRefs}).`);
+  for (const line of stripMarkdown(body).split('\n')) {
+    const contentStart = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*/.exec(line)[0].length;
+    if (line[contentStart] === '>') continue;
+    for (const match of line.matchAll(closingReferencePattern)) {
+      if (!hasClauseBoundary(line, match.index, contentStart)) continue;
+      const nameWithOwner = match[1] ?? match[3];
+      if (nameWithOwner && !sameRepository(nameWithOwner, repository)) continue;
+      const number = Number(match[2] ?? match[4]);
+      if (!positive(number) || number > maxGraphqlInt) continue;
+      numbers.add(number);
+      ensure(numbers.size <= maxBodyClosingRefs,
+        `Too many closing issue references in PR body (maximum ${maxBodyClosingRefs}).`);
+    }
   }
   return numbers;
 }
