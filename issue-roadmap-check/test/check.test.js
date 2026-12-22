@@ -312,7 +312,7 @@ test('invalid inputs fail before accessing project data', async () => {
   }
 });
 
-test('only opening a PR or editing its body with a closing hint triggers a recheck', async () => {
+test('recheck native links on open or body edit when there is a closing hint', async () => {
   for (const body of ['Fixes #123', 'Closes NVIDIA/cudf-spark-jni#7', 'Resolves #7',
     'Fixed https://github.com/NVIDIA/cudf-spark/issues/7']) {
     const f = fixture();
@@ -346,6 +346,17 @@ test('only opening a PR or editing its body with a closing hint triggers a reche
     await f.run('no_issues');
     assert.deepEqual(f.waits, []);
   }
+});
+
+test('retargeting to the default branch rechecks native links before clearing a reminder', async () => {
+  const f = fixture();
+  Object.assign(f.context.payload, {action: 'edited', changes: {base: {ref: {from: 'release/26.12'}}}});
+  f.api.listComments = () => [comment(`${marker}\n### 🔴 Issue Roadmap check`)];
+  f.api.closing = () => closing(page(f.requests('closing').length === 1 ? [] : [issue()]));
+  await f.run('missing');
+  assert.deepEqual(f.waits, [2000]);
+  assert.equal(f.requests('closing').length, 2);
+  assert.match(f.written(), /🔴 Issue Roadmap check/);
 });
 
 test('default branch rechecks partially indexed native links once on open or body edit', async () => {
@@ -766,11 +777,11 @@ test('follow an all-null project page and report missing if no target is visible
 });
 
 test('accept partial GraphQL results only for forbidden null project items or projects', async () => {
-  const path = ['nodes', 0, 'projectItems', 'nodes', 0];
+  const items = ['nodes', 0, 'projectItems', 'nodes'];
+  const data = projects(['I7', page([item('26.12'), null, {project: null}])]);
   const failure = fields => Object.assign(new Error('project-secret'), {name: 'GraphqlResponseError', ...fields});
-  for (const hidden of [null, {project: null}]) {
-    const data = projects(['I7', page([hidden, item('26.12')])]);
-    const errors = [{type: 'FORBIDDEN', path: hidden === null ? path : [...path, 'project']}];
+  for (const path of [[...items, 1], [...items, 1, 'project'], [...items, 2, 'project']]) {
+    const errors = [{type: 'FORBIDDEN', path}];
     for (const response of [
       {...data, errors}, {data, errors}, failure({data, errors}),
       failure({response: {data}, errors}), failure({response: {data: {data, errors}}}),
@@ -793,7 +804,7 @@ test('reject project query errors outside the exact forbidden null slots', async
     [forbidden(['organization', 'projectV2'])], [forbidden(['nodes', 0])],
     [forbidden(['nodes', 0, 'projectItems'])], [forbidden([...items, 0, 'fieldValueByName'])],
     [forbidden([...items, 0])], [forbidden([...items, 0, 'project'])],
-    [forbidden([...items, 1, 'project'])], [forbidden([...items, 2])],
+    [forbidden([...items, 2])],
     [forbidden([...items, 2, 'project', 'id'])], [forbidden([...items, '1'])],
     [forbidden(['nodes', '0', 'projectItems', 'nodes', 1])], [forbidden([...items, 3])],
     [forbidden(['nodes', 1, 'projectItems', 'nodes', 1])], [forbidden(null)],
@@ -1061,12 +1072,26 @@ test('ignore closed fences in lists, indented blocks and blockquotes', async () 
   for (const [start, indent] of [
     ['- ', '  '], ['* ', '  '], ['+ ', '  '], ['10. ', '    '], ['1) ', '   '],
     ['  ', '  '], ['    ', '    '], ['> ', '> '], ['- > ', '  > '],
+    ['> ', '>'], [' >   ', '> '], ['- > ', '  >'],
   ]) {
     for (const fence of ['```', '~~~']) {
       await assertBodyReferences(`${start}${fence}text\n\n${indent}Fixes #7\n${indent}${fence}\n\nFixes #8`, [8]);
     }
   }
   await assertBodyReferences('- ```inline``` Fixes #12\nFixes #13', [13]);
+});
+
+test('quoted or over-indented fences cannot close the surrounding code block', async () => {
+  for (const fence of ['```', '~~~']) {
+    for (const [start, indent] of [['', ''], ['- ', '  '], ['> ', '> ']]) {
+      for (const inner of ['> ', '    ']) {
+        await assertBodyReferences([
+          start + fence + 'md', indent + inner + fence, indent + 'Fixes #7', indent + fence, '', 'Fixes #8',
+        ].join('\n'), [8]);
+      }
+      await assertBodyReferences(`${start}${fence}md\n${indent}   ${fence}\nFixes #8`, [8]);
+    }
+  }
 });
 
 test('accept closing references at clause boundaries on non-default branches', async () => {
@@ -1087,6 +1112,21 @@ test('accept closing references at clause boundaries on non-default branches', a
     '> Fixes #9. Closes #11 (Fixes #12)',
     'obj.fix #10',
   ].join('\n'), []);
+});
+
+test('allow This and This PR only at closing clause boundaries', async () => {
+  await assertBodyReferences([
+    'This fixes #13929', 'This PR closes #13930', 'Done. This PR resolves #13931', '(This fixes #13932)',
+    '- THIS\tpr  fixes #13933',
+  ].join('\n'), [13929, 13930, 13931, 13932, 13933]);
+  await assertBodyReferences('Whether this fixes #4. Not sure if this PR fixes #5.', []);
+});
+
+test('a comma continues only a preceding closing reference on the same line', async () => {
+  await assertBodyReferences('Fixes #7, Closes #8, Resolves #9', [7, 8, 9]);
+  await assertBodyReferences('Fixes other/repo#7, Closes #8 \t,\tResolves #9', [8, 9]);
+  await assertBodyReferences('This PR does not fix #1, close #2. If X fails, close #99', []);
+  await assertBodyReferences('Fixes #7 and if needed, close #8\nFixes #9, #10', [7, 9]);
 });
 
 test('non-default branch ignores PRs, missing issues and issues transferred to another repository', async () => {
@@ -1202,11 +1242,14 @@ test('non-default branch fails closed on issue lookup errors, invalid payloads, 
   await withinCap.run('passed');
   assert.equal(withinCap.requests('resolveIssue').length, 20);
 
-  const overCap = fixture();
-  overCap.pr.base.ref = 'branch-26.06';
-  overCap.pr.body = Array.from({length: 21}, (_, i) => `Fixes #${i + 1}`).join('\n');
-  overCap.api.closing = () => closing(page([]), 'main');
-  await overCap.run('error');
-  assert.deepEqual(overCap.requests('resolveIssue'), []);
-  assert.deepEqual(overCap.clients, []);
+  for (const separator of ['\n', ', ']) {
+    const overCap = fixture();
+    overCap.pr.base.ref = 'branch-26.06';
+    overCap.pr.body = Array.from({length: 21}, (_, i) => `Fixes #${i + 1}`).join(separator);
+    overCap.api.closing = () => closing(page([]), 'main');
+    await overCap.run('error');
+    assert.match(overCap.errors[0], /Too many closing issue references/);
+    assert.deepEqual(overCap.requests('resolveIssue'), []);
+    assert.deepEqual(overCap.clients, []);
+  }
 });

@@ -25,6 +25,8 @@ It skips cross-repository issues, including issues transferred elsewhere.
   `Resolves https://github.com/owner/repo/issues/9`. Repository names are
   matched case-insensitively. Closing keywords count at the start of a line
   or list item, after `(` or `[`, or after `.`, `;`, `!`, or `?` followed by whitespace.
+  At these boundaries, you can prefix the keyword with `This` or `This PR`
+  and repeat keywords in a comma-separated list (e.g., `Fixes #7, Closes #8`).
   Fenced code blocks, inline code, HTML comments, and blockquotes are ignored.
   More than 20 distinct same-repository references in the body fail the check.
 

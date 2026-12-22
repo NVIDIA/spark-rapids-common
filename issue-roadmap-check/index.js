@@ -24,8 +24,9 @@ const bot = 'github-actions[bot]';
 const repositoryPattern = /^[a-zA-Z0-9-]+\/(?!\.\.?$)[a-zA-Z0-9_.-]+$/;
 const shaPattern = /^[0-9a-f]{40}$/i;
 const closingKeyword = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b[^\r\n]{0,256}?(?:#[1-9]\d*|github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*)/i;
+// Include "This" or "This PR" in the match so the same clause boundary applies to the prefix.
 const closingReferencePattern =
-  /(?<![\w/-])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)(?:[ \t]{0,32}:[ \t]{0,32}|[ \t]{1,32})(?:https:\/\/github\.com\/([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)\/issues\/([1-9]\d*)\/?(?![\w/#?])|([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)?#([1-9]\d*)(?![\w]))/gi;
+  /(?<![\w/-])(?:this[ \t]+(?:pr[ \t]+)?)?(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)(?:[ \t]{0,32}:[ \t]{0,32}|[ \t]{1,32})(?:https:\/\/github\.com\/([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)\/issues\/([1-9]\d*)\/?(?![\w/#?])|([a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)?#([1-9]\d*)(?![\w]))/gi;
 const maxBodyClosingRefs = 20;
 const maxGraphqlInt = 2147483647;
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -243,18 +244,23 @@ function stripMarkdown(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trimEnd();
     if (fence) {
-      const close = /^[ \t>]*(`{3,}|~{3,})$/.exec(line);
-      if (close?.[1].startsWith(fence)) fence = null;
+      if (!line.startsWith(fence.prefix)) continue;
+      const close = /^( {0,3}>[ \t]?)? {0,3}(`{3,}|~{3,})$/.exec(line.slice(fence.prefix.length));
+      if (close && Boolean(close[1]) === fence.quoted && close[2].startsWith(fence.marks)) fence = null;
       continue;
     }
 
-    const open = /^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)$/s.exec(line);
+    const open = /^([ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$/s.exec(line);
     const comment = /^[ \t]*<!--/.exec(line);
     if (!line) {
       flush();
-    } else if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+    } else if (open && (open[2][0] === '~' || !open[3].includes('`'))) {
       flush();
-      fence = open[1];
+      // Match the final quote separately because its padding can vary between lines.
+      const outer = open[1].replace(/>[ \t]*$/, '');
+      // Top-level fences allow up to three spaces. List markers become spaces on continuation lines.
+      const prefix = /^ {0,3}$/.test(outer) ? '' : outer.replace(/[^ \t>]/g, ' ');
+      fence = {prefix, quoted: outer !== open[1], marks: open[2]};
     } else if (comment) {
       // Only a block comment can span paragraphs.
       flush();
@@ -270,10 +276,14 @@ function stripMarkdown(text) {
   return paragraphs.join('\n');
 }
 
-function hasClauseBoundary(line, index, contentStart) {
+function hasClauseBoundary(line, index, contentStart, lastRefEnd) {
   if (index === contentStart) return true;
   let i = index - 1;
   while (line[i] === ' ' || line[i] === '\t') i--;
+  if (line[i] === ',' && i < index - 1) {
+    while (line[i - 1] === ' ' || line[i - 1] === '\t') i--;
+    return i === lastRefEnd;
+  }
   return line[i] === '(' || line[i] === '[' || (i < index - 1 && '.;!?'.includes(line[i]));
 }
 
@@ -283,8 +293,10 @@ function parseBodyClosingReferences(body, repository) {
   for (const line of stripMarkdown(body).split('\n')) {
     const contentStart = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*/.exec(line)[0].length;
     if (line[contentStart] === '>') continue;
+    let lastRefEnd = -1;
     for (const match of line.matchAll(closingReferencePattern)) {
-      if (!hasClauseBoundary(line, match.index, contentStart)) continue;
+      if (!hasClauseBoundary(line, match.index, contentStart, lastRefEnd)) continue;
+      lastRefEnd = match.index + match[0].length;
       const nameWithOwner = match[1] ?? match[3];
       if (nameWithOwner && !sameRepository(nameWithOwner, repository)) continue;
       const number = Number(match[2] ?? match[4]);
@@ -409,7 +421,7 @@ function isInaccessibleProjectItem(error, data) {
   if (!inBounds(items, path[4])) return false;
   const item = items[path[4]];
   if (path.length === 5) return item === null;
-  return path.length === 6 && path[5] === 'project' && item?.project === null;
+  return path.length === 6 && path[5] === 'project' && (item === null || item?.project === null);
 }
 
 async function readRoadmaps(client, {owner, login, number}, ids) {
@@ -629,9 +641,10 @@ async function findClosingIssues(pr, comment, wait) {
     return issues;
   }
   // Even a nonempty list can be missing new links or still contain removed ones.
-  const openedOrBodyEdited = payload.action === 'opened' ||
-    (payload.action === 'edited' && Object.hasOwn(payload.changes ?? {}, 'body'));
-  if (eventName === 'pull_request_target' && openedOrBodyEdited && (comment || closingKeyword.test(pull.body ?? ''))) {
+  const changes = payload.changes ?? {};
+  const linksMayHaveChanged = payload.action === 'opened' ||
+    (payload.action === 'edited' && (Object.hasOwn(changes, 'body') || Object.hasOwn(changes, 'base')));
+  if (eventName === 'pull_request_target' && linksMayHaveChanged && (comment || closingKeyword.test(pull.body ?? ''))) {
     await wait(2000);
     return (await closingIssues(pr)).issues;
   }
