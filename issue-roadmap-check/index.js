@@ -318,6 +318,15 @@ function parseBodyClosingReferences(body, repository) {
   return numbers;
 }
 
+function hasBodyClosingReference(body, repository) {
+  try {
+    return parseBodyClosingReferences(body, repository).size > 0;
+  } catch (error) {
+    if (error instanceof CheckError) return true;
+    throw error;
+  }
+}
+
 async function resolveIssue(github, repo, number, includeLabels) {
   const query = `
     query ResolveIssue($owner: String!, $repo: String!, $number: Int!, $includeLabels: Boolean!) {
@@ -645,7 +654,7 @@ async function resolvePull(github, context, options) {
 
 async function findClosingIssues(pr, comment, wait) {
   const {eventName, payload, pull} = pr;
-  const {issues, defaultBranch} = await closingIssues(pr);
+  let {issues, defaultBranch} = await closingIssues(pr);
   if (pull.base.ref !== defaultBranch) {
     // GitHub does not auto-link closing keywords on non-default base branches.
     await addBodyClosingIssues(pr, issues);
@@ -655,9 +664,15 @@ async function findClosingIssues(pr, comment, wait) {
   const changes = payload.changes ?? {};
   const linksMayHaveChanged = payload.action === 'opened' ||
     (payload.action === 'edited' && (Object.hasOwn(changes, 'body') || Object.hasOwn(changes, 'base')));
-  if (eventName === 'pull_request_target' && linksMayHaveChanged && (comment || closingKeyword.test(pull.body ?? ''))) {
-    await wait(2000);
-    return (await closingIssues(pr)).issues;
+  if (eventName !== 'pull_request_target' || !linksMayHaveChanged ||
+      (!comment && !closingKeyword.test(pull.body ?? ''))) {
+    return issues;
+  }
+  // Back off up to 2/4/8/16s while GitHub indexes a same-repository closing keyword.
+  for (const [attempt, delay] of [2000, 4000, 8000, 16000].entries()) {
+    await wait(delay);
+    ({issues} = await closingIssues(pr));
+    if (issues.size || (attempt === 0 && !hasBodyClosingReference(pull.body, pr.repository))) break;
   }
   return issues;
 }

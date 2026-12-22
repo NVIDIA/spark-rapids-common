@@ -364,6 +364,34 @@ test('retargeting to the default branch rechecks native links before clearing a 
   assert.match(f.written(), /🔴 Issue Roadmap check/);
 });
 
+test('default branch backs off 2/4/8/16s only while a same-repo closing reference stays unindexed', async () => {
+  const delayed = fixture();
+  Object.assign(delayed.context.payload, {action: 'edited', changes: {base: {ref: {from: 'release/26.12'}}}});
+  delayed.pr.body = 'Fixes #7';
+  delayed.api.closing = () => closing(page(delayed.requests('closing').length < 4 ? [] : [issue()]));
+  await delayed.run('missing');
+  assert.deepEqual(delayed.waits, [2000, 4000, 8000]);
+  assert.equal(delayed.requests('closing').length, 4);
+
+  for (const body of ['Fixes #7', Array.from({length: 21}, (_, i) => `Fixes #${i + 1}`).join('\n')]) {
+    const f = fixture();
+    f.pr.body = body;
+    f.api.closing = () => closing(page([]));
+    await f.run('no_issues');
+    assert.deepEqual(f.waits, [2000, 4000, 8000, 16000]);
+    assert.equal(f.requests('closing').length, 5);
+  }
+
+  for (const body of ['<!-- Fixes #7 -->', 'Does not fix #7', 'Fixes other/repo#7']) {
+    const f = fixture();
+    f.pr.body = body;
+    f.api.closing = () => closing(page([]));
+    await f.run('no_issues');
+    assert.deepEqual(f.waits, [2000]);
+    assert.equal(f.requests('closing').length, 2);
+  }
+});
+
 test('default branch rechecks partially indexed native links once on open or body edit', async () => {
   for (const [action, name, expected] of [
     ['edited', repo, ['I7', 'I8']],
