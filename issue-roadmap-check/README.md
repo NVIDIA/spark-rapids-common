@@ -41,9 +41,13 @@ The same rules apply to every base branch after deduplication.
   Issues outside the project count as missing. The action never assigns a Roadmap.
 
 Invalid links and missing Roadmaps both fail the job and appear in one sticky
-PR comment. After correcting the links or Roadmaps, use GitHub Actions
-**Re-run** to refresh the comment. A passing check updates an existing reminder
-and otherwise stays silent.
+PR comment. A passing check updates an existing reminder and otherwise stays
+silent. The comment shows the last completed check. An `error` fails the job
+and leaves any existing comment unchanged, even if it shows 🟢.
+
+After correcting the links or Roadmaps, use GitHub Actions **Re-run** to
+refresh the comment. Both **Re-run** and `workflow_dispatch` require repository
+write access. If you lack write access, ask a maintainer to rerun the check.
 
 ## Inputs
 
@@ -78,7 +82,7 @@ result. The action omits the column if the runner lacks `python3` to parse
 | `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
 | `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
 | `skipped` | Success | The event is ineligible, the PR is missing or closed, the base branch or body changed before a comment write, or an automatic run found `[bot]` in the title. |
-| `error` | Failed | A required check failed, for example because of permissions or incomplete API data. |
+| `error` | Failed | The check could not finish (e.g., a required API read failed or the PR body exceeded the 20-reference limit). Any existing sticky comment still shows the last completed check. |
 
 ## Caller workflow
 
@@ -93,6 +97,15 @@ valid link requires a Roadmap check.
 The job grants the repository token PR read and comment write access
 (`pull-requests: write`) and issue read access (`issues: read`). Omit
 `contents: read` when `suggest-version` is disabled.
+
+To limit automatic checks to PRs targeting `main` or `release/*`, add
+`branches: [main, 'release/*']` under `pull_request_target`. The `release/*`
+pattern matches one level below `release/` (e.g., `release/26.12`). The filter
+does not apply to manual `workflow_dispatch` runs.
+
+Maintainers can run `workflow_dispatch` from `main` with `pr_number` after
+GitHub's 30-day rerun window or after changing linked issues in the PR's
+**Development** sidebar. Sidebar edits do not trigger `pull_request_target`.
 
 ```yaml
 name: Pre-merge issue Roadmap check
