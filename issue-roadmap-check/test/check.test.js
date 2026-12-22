@@ -107,6 +107,8 @@ function fixture() {
       const params = {baseUrl: 'https://api.github.com', url: '/repos/test', method, ...options,
         request: {proxy: true, retries: 3, ...options?.request}};
       return wrap(async () => {
+        // Octokit's endpoint.merge reapplies request defaults after the hook.
+        params.request = {retries: 3, ...params.request};
         calls.push({name, project, options: {...params}});
         return {data: await api[name](params)};
       }, params);
@@ -158,7 +160,6 @@ function fixture() {
       assert.equal(options.request.redirect, 'error');
       assert.ok(options.request.signal instanceof AbortSignal);
       assert.equal(options.request.proxy, true);
-      assert.equal(Object.hasOwn(options.request, 'retries'), name === 'createComment');
       assert.equal(options.request.retries, name === 'createComment' ? 0 : undefined);
       if (name === 'closing' || name === 'resolveIssue') {
         assert.match(options.query, /\.\.\.LinkedIssue/);
@@ -747,16 +748,20 @@ test('sync the PR label only for missing Roadmaps, including mixed failures', as
 });
 
 test('recheck live PR labels and skip stale writes', async () => {
-  for (const [change, result] of [
+  for (const [change, result, hasComment] of [
     [{base: {ref: 'release/26.12'}}, 'skipped'], [{body: 'Fixes #8'}, 'skipped'],
-    [{labels: undefined}, 'error'], [{labels: [null]}, 'error'], [{labels: [{name: ' '}]}, 'error'],
+    [{labels: undefined}, 'error'], [{labels: [null]}, 'error', true], [{labels: [{name: ' '}]}, 'error'],
     [{labels: [{name: 'Needs-Roadmap'}]}, 'missing'],
   ]) {
     const f = fixtureWithPullChange(change);
     f.env.MISSING_ROADMAP_LABEL = 'needs-roadmap';
     f.pr.labels = [];
+    if (hasComment) f.api.listComments = () => [comment()];
     await f.run(result);
-    if (result === 'error') assert.deepEqual(f.errors, ['Missing or invalid PR labels.']);
+    if (result === 'error') {
+      assert.deepEqual(f.errors, ['Missing or invalid PR labels.']);
+      assert.deepEqual([...f.requests('createComment'), ...f.requests('updateComment')], []);
+    }
     assert.deepEqual([...f.requests('addLabels'), ...f.requests('removeLabel')], []);
   }
 });

@@ -57,10 +57,10 @@ function optionsFromEnv(env) {
 function configureRequests(client) {
   client.hook.wrap('request', async (request, options) => {
     ensure(new URL(options.url, options.baseUrl).origin === apiUrl, 'Invalid GitHub API origin.');
-    // Keep retry-exempt status codes working despite actions/github-script#732,
-    // while preserving explicit request.retries = 0 on non-idempotent writes.
+    // Explicit undefined prevents endpoint.merge from restoring the default
+    // retry count for exempt errors (actions/github-script#732).
     const {retries, ...rest} = options.request ?? {};
-    options.request = {...rest, ...(retries === 0 ? {retries: 0} : {}),
+    options.request = {...rest, retries: retries === 0 ? 0 : undefined,
       redirect: 'error', signal: AbortSignal.timeout(30000)};
     try {
       return await request(options);
@@ -647,7 +647,9 @@ async function resolvePull(github, context, options) {
       // The default workflow does not start a replacement run for a push.
       this.revalidatedPull ??= await openPull(github, repo, number);
       const current = this.revalidatedPull;
-      return isEligible(current) && current.base.ref === pull.base.ref && current.body === pull.body ? current : null;
+      if (!isEligible(current) || current.base.ref !== pull.base.ref || current.body !== pull.body) return null;
+      if (this.missingRoadmapLabel) findPrLabel(current, this.missingRoadmapLabel);
+      return current;
     },
   };
 }

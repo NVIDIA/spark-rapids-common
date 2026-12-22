@@ -44,8 +44,9 @@ The same rules apply to every base branch after deduplication.
 
 Invalid links and missing Roadmaps both fail the job and appear in one sticky
 PR comment. A passing check updates an existing reminder and otherwise stays
-silent. The comment shows the last completed check. An `error` fails the job
-and leaves any existing comment unchanged, even if it shows 🟢.
+silent. The comment shows the last completed check. Errors before publication
+leave any existing comment unchanged, even if it shows 🟢. A subsequent label
+update can still fail the job.
 
 After correcting the links or Roadmaps, use GitHub Actions **Re-run** to
 refresh the comment. Both **Re-run** and `workflow_dispatch` require repository
@@ -72,7 +73,7 @@ The action still checks closure reasons.
 Leave `missing-roadmap-label` empty to disable PR labeling. With the existing
 `pull-requests: write` permission, the action adds the label if any valid closing
 issue lacks a Roadmap, even alongside invalid links, and removes it otherwise.
-We recommend creating the label in the target repository first.
+With the sample permissions, the label must already exist in the target repository.
 
 When enabled, the target branch version comes from the direct project version
 in `pom.xml` at `base.sha`. For `NVIDIA/cudf-spark` targeting `gh-pages`, it
@@ -90,7 +91,7 @@ result. The action omits the column if the runner lacks `python3` to parse
 | `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
 | `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
 | `skipped` | Success | The event is ineligible, the PR is missing or closed, the base branch or body changed before a comment write, or an automatic run found `[bot]` in the title. |
-| `error` | Failed | The check could not finish (e.g., a required API read failed or the PR body exceeded the 20-reference limit). Any existing sticky comment still shows the last completed check. |
+| `error` | Failed | Errors before publication (e.g., a failed API read or exceeding the 20-reference limit) leave the comment unchanged. A failed label update does not undo a published comment. |
 
 ## Caller workflow
 
