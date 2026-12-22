@@ -234,7 +234,10 @@ test('eligible events without closing issues never access the project token or f
 test('title-only PR edits still fail when a linked issue has no Roadmap', async () => {
   const f = fixture();
   Object.assign(f.context.payload, {action: 'edited', changes: {title: {from: 'Original'}}});
+  f.pr.body = 'Fixes #7';
   await f.run('missing');
+  assert.deepEqual(f.waits, []);
+  assert.equal(f.requests('closing').length, 1);
   assert.ok(f.written('createComment').includes('[#7]'));
 });
 
@@ -309,7 +312,7 @@ test('invalid inputs fail before accessing project data', async () => {
   }
 });
 
-test('only opened and edited PRs with a closing hint wait once for references', async () => {
+test('only opening a PR or editing its body with a closing hint triggers a recheck', async () => {
   for (const body of ['Fixes #123', 'Closes NVIDIA/cudf-spark-jni#7', 'Resolves #7',
     'Fixed https://github.com/NVIDIA/cudf-spark/issues/7']) {
     const f = fixture();
@@ -321,9 +324,10 @@ test('only opened and edited PRs with a closing hint wait once for references', 
   const f = fixture();
   Object.assign(f.context.payload, {action: 'edited', changes: {body: {from: 'Fixes #7'}}});
   f.api.listComments = () => [comment()];
-  f.api.closing = () => closing(page([]));
+  f.api.closing = () => closing(page(f.requests('closing').length === 1 ? [issue()] : []));
   await f.run('no_issues');
   assert.deepEqual(f.waits, [2000]);
+  assert.equal(f.requests('closing').length, 2);
   assert.deepEqual(f.written().split('\n'), [
     marker,
     '### 🟢 Issue Roadmap check',
@@ -341,6 +345,27 @@ test('only opened and edited PRs with a closing hint wait once for references', 
     f.api.closing = () => closing(page([]));
     await f.run('no_issues');
     assert.deepEqual(f.waits, []);
+  }
+});
+
+test('default branch rechecks partially indexed native links once on open or body edit', async () => {
+  for (const [action, name, expected] of [
+    ['edited', repo, ['I7', 'I8']],
+    ['opened', 'other/repo', ['I8']],
+    ['edited', 'other/repo', ['I8']],
+  ]) {
+    const f = fixture();
+    const first = issue(7, name);
+    const from = `Fixes ${name}#7`;
+    if (action === 'edited') Object.assign(f.context.payload, {action, changes: {body: {from}}});
+    f.pr.body = `${from}. Closes #8`;
+    f.api.closing = () => closing(page(f.requests('closing').length === 1 ? [first] : [first, issue(8)]));
+    f.api.projects = ({variables: {ids}}) => projects(...ids.map(id => [id, page(id === 'I7' ? [item('26.12')] : [])]));
+    await f.run('missing');
+    assert.deepEqual(f.waits, [2000]);
+    assert.equal(f.requests('closing').length, 2);
+    assert.deepEqual(f.requests('resolveIssue'), []);
+    assert.deepEqual(f.requests('projects')[0].variables.ids, expected);
   }
 });
 
@@ -926,7 +951,7 @@ test('sanitize HTTP and network errors before failing the action', async () => {
   }
 });
 
-test('both base branches skip cross-repository issues without lookups, retries or project access', async () => {
+test('both base branches skip cross-repository issues without issue lookups or project access', async () => {
   for (const ref of ['main', 'branch-26.06']) {
     const f = fixture();
     Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
@@ -935,7 +960,7 @@ test('both base branches skip cross-repository issues without lookups, retries o
     f.api.closing = () => closing(page([issue(9, 'other/repo')]));
     await f.run('no_issues');
     assert.deepEqual(f.clients, []);
-    assert.deepEqual(f.waits, []);
+    assert.deepEqual(f.waits, ref === 'main' ? [2000] : []);
     assert.deepEqual(f.requests('resolveIssue'), []);
   }
 });
@@ -1065,7 +1090,7 @@ test('accept closing references at clause boundaries on non-default branches', a
 });
 
 test('non-default branch ignores PRs, missing issues and issues transferred to another repository', async () => {
-  for (const notFoundMode of ['returned', 'thrown']) {
+  for (const notFoundMode of ['returned', 'thrown', 'response', 'wrapped']) {
     const f = fixture();
     Object.defineProperty(f.env, 'PROJECT_TOKEN', {get() { throw new Error('Unexpected credential access'); }});
     f.pr.base.ref = 'branch-26.06';
@@ -1075,15 +1100,48 @@ test('non-default branch ignores PRs, missing issues and issues transferred to a
       if (number === 10) return {repository: {issueOrPullRequest: {__typename: 'PullRequest'}}};
       if (number === 11) return resolved(null);
       if (number === 12) {
-        const errors = [{type: 'NOT_FOUND', message: 'Could not resolve to an Issue.'}];
-        if (notFoundMode === 'returned') return {repository: null, errors};
-        throw Object.assign(new Error('github-secret'), {errors});
+        const data = resolved(null);
+        const errors = [{type: 'NOT_FOUND', path: ['repository', 'issueOrPullRequest'], message: 'Issue not found'}];
+        if (notFoundMode === 'returned') return {data, errors};
+        if (notFoundMode === 'response') throw Object.assign(new Error('github-secret'), {response: {data}, errors});
+        if (notFoundMode === 'wrapped') throw Object.assign(new Error('github-secret'), {response: {data: {data, errors}}});
+        throw Object.assign(new Error('github-secret'), {data, errors});
       }
       return resolved(issue(99, 'other/transferred'));
     };
     await f.run('no_issues');
     assert.deepEqual(f.requests('resolveIssue').map(r => r.variables.number), [10, 11, 12, 13]);
     assert.deepEqual(f.clients, []);
+  }
+});
+
+test('non-default branch rejects NOT_FOUND errors outside an explicitly null issue lookup', async () => {
+  const lookup = ['repository', 'issueOrPullRequest'];
+  const notFound = path => ({type: 'NOT_FOUND', path, message: 'Not found'});
+  for (const [data, errors] of [
+    [{repository: null}, [notFound(['repository'])]],
+    [resolved(null), [notFound()]],
+    [resolved(null), [notFound([...lookup, 'repository'])]],
+    [resolved(null), [notFound([...lookup, 'labels'])]],
+    [resolved(null), [notFound(lookup), notFound(['repository'])]],
+    [resolved(issue()), [notFound(lookup)]],
+    [{repository: null}, [notFound(lookup)]],
+    [{repository: {}}, [notFound(lookup)]],
+    [undefined, [notFound(lookup)]],
+  ]) {
+    for (const thrown of [false, true]) {
+      const f = fixture();
+      f.pr.base.ref = 'release/26.12';
+      f.pr.body = 'Fixes #7';
+      f.api.closing = () => closing(page([]));
+      f.api.resolveIssue = () => {
+        if (thrown) throw Object.assign(new Error('github-secret'), {data, errors});
+        return {data, errors};
+      };
+      await f.run('error');
+      assert.match(f.errors[0], /GitHub GraphQL request failed: Not found/);
+      assert.deepEqual(f.clients, []);
+    }
   }
 });
 

@@ -74,10 +74,13 @@ function graphqlErrors(source) {
   return source?.errors ?? source?.response?.errors ?? source?.response?.data?.errors;
 }
 
-function isNotFoundErrors(errors) {
-  // A missing field such as labels does not mean the issue itself is missing.
-  return Array.isArray(errors) && errors.length > 0 && errors.every(e => e?.type === 'NOT_FOUND' &&
-    (!e.path || ['repository', 'issueOrPullRequest'].includes(e.path.at(-1))));
+function isNotFoundErrors(errors, data) {
+  const repository = data?.repository;
+  if (!repository || typeof repository !== 'object' || Array.isArray(repository) ||
+      repository.issueOrPullRequest !== null) return false;
+  return Array.isArray(errors) && errors.length > 0 && errors.every(e =>
+    e?.type === 'NOT_FOUND' && Array.isArray(e.path) && e.path.length === 2 &&
+    e.path[0] === 'repository' && e.path[1] === 'issueOrPullRequest');
 }
 
 function checkGraphqlErrors(errors) {
@@ -190,7 +193,7 @@ async function closingIssues({github, repo, number, repository, includeLabels}) 
     }
     cursor = next;
   } while (cursor);
-  return {issues, defaultBranch, rawCount: seenIds.size};
+  return {issues, defaultBranch};
 }
 
 function stripInline(text) {
@@ -306,16 +309,18 @@ async function resolveIssue(github, repo, number, includeLabels) {
     }
     ${issueFragment}`;
   let data;
+  let errors;
   try {
-    data = await github.graphql(query, {...repo, number, includeLabels});
+    const response = await github.graphql(query, {...repo, number, includeLabels});
+    data = response?.data ?? response;
+    errors = response?.errors;
   } catch (error) {
-    const errors = graphqlErrors(error);
-    if (isNotFoundErrors(errors)) return null;
-    checkGraphqlErrors(errors);
-    throw error;
+    errors = graphqlErrors(error);
+    if (!Array.isArray(errors) || !errors.length) throw error;
+    data = error.data ?? error.response?.data?.data ?? error.response?.data;
   }
-  if (isNotFoundErrors(data?.errors)) return null;
-  checkGraphqlErrors(data?.errors);
+  if (isNotFoundErrors(errors, data)) return null;
+  checkGraphqlErrors(errors);
   ensure(data?.repository && typeof data.repository === 'object' &&
     Object.hasOwn(data.repository, 'issueOrPullRequest'), 'Invalid issue lookup response.');
   const node = data.repository.issueOrPullRequest;
@@ -617,15 +622,16 @@ async function resolvePull(github, context, options) {
 
 async function findClosingIssues(pr, comment, wait) {
   const {eventName, payload, pull} = pr;
-  const {issues, defaultBranch, rawCount} = await closingIssues(pr);
+  const {issues, defaultBranch} = await closingIssues(pr);
   if (pull.base.ref !== defaultBranch) {
     // GitHub does not auto-link closing keywords on non-default base branches.
     await addBodyClosingIssues(pr, issues);
     return issues;
   }
-  // GitHub may still be indexing references after the PR is opened or edited.
-  if (!rawCount && eventName === 'pull_request_target' && ['opened', 'edited'].includes(payload.action) &&
-      (comment || closingKeyword.test(pull.body ?? ''))) {
+  // Even a nonempty list can be missing new links or still contain removed ones.
+  const openedOrBodyEdited = payload.action === 'opened' ||
+    (payload.action === 'edited' && Object.hasOwn(payload.changes ?? {}, 'body'));
+  if (eventName === 'pull_request_target' && openedOrBodyEdited && (comment || closingKeyword.test(pull.body ?? ''))) {
     await wait(2000);
     return (await closingIssues(pr)).issues;
   }
