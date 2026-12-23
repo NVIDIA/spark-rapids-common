@@ -586,8 +586,8 @@ function renderComment({issues, invalid, roadmaps, missing}, version, workflow, 
   const workflowName = cell(nonempty(workflow) ? workflow : 'Issue Roadmap check');
   const workflowRef = runUrl ? `[${workflowName}](${runUrl})` : `"${workflowName}"`;
   lines.push('',
-    `**Note: Please rerun the ${workflowRef} workflow. Please manually refresh this PR page to see ` +
-    'the latest result after the workflow completes if this comment does not update automatically.**');
+    `**Note: To re-check after updating issue Roadmaps or status, rerun the ${workflowRef} workflow. ` +
+    'Once it completes, refresh this page if this comment does not update automatically.**');
   return lines.join('\n');
 }
 

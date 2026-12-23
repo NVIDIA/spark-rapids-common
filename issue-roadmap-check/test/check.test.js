@@ -340,8 +340,8 @@ test('recheck native links on open or body edit when there is a closing hint', a
     '',
     'No linked closing issues require a Roadmap.',
     '',
-    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. Please manually refresh this PR page to see ` +
-      'the latest result after the workflow completes if this comment does not update automatically.**',
+    `**Note: To re-check after updating issue Roadmaps or status, rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. ` +
+      'Once it completes, refresh this page if this comment does not update automatically.**',
   ]);
   assert.deepEqual(f.clients, []);
   for (const action of ['reopened', 'synchronize', 'ready_for_review']) {
@@ -638,8 +638,8 @@ test('empty fields and absent items fail the job; passing first check stays sile
   assert.deepEqual(lines.slice(0, 4), [marker, '### 🟢 Issue Roadmap check', '', '| Linked Issue | Current Roadmap |']);
   assert.match(lines[5], /\| \[#7\]\(.*\) Fix issue 7 \| 26\.12 \|/);
   assert.equal(lines.at(-1),
-    `**Note: Please rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. Please manually refresh this PR page to see ` +
-      'the latest result after the workflow completes if this comment does not update automatically.**');
+    `**Note: To re-check after updating issue Roadmaps or status, rerun the [${defaultWorkflow}](${defaultRunUrl}) workflow. ` +
+      'Once it completes, refresh this page if this comment does not update automatically.**');
 });
 
 test('render workflow rerun note with escaped name, optional run URL, and fallback name', async () => {
@@ -665,8 +665,8 @@ test('render workflow rerun note with escaped name, optional run URL, and fallba
       '| Linked Issue | Current Roadmap |',
     ]);
     assert.equal(lines.at(-1),
-      `**Note: Please rerun the ${expectedRef} workflow. Please manually refresh this PR page to see ` +
-        'the latest result after the workflow completes if this comment does not update automatically.**');
+      `**Note: To re-check after updating issue Roadmaps or status, rerun the ${expectedRef} workflow. ` +
+        'Once it completes, refresh this page if this comment does not update automatically.**');
   }
 });
 
