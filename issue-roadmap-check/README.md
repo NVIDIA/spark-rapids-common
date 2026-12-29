@@ -75,9 +75,9 @@ Leave `missing-roadmap-label` empty to disable PR labeling. With the existing
 issue has a missing or mismatched Roadmap, even alongside invalid links, and
 removes it otherwise.
 With the sample permissions, the label must already exist in the target repository.
-Automatic checks respect manual removal while the recorded issues, Roadmaps,
-target version and label configuration remain unchanged, even after merge.
-Use `workflow_dispatch` to force label synchronization.
+Checks respect manual removal while the recorded issues, Roadmaps,
+target version and label configuration remain unchanged, including after merge
+and on manual `workflow_dispatch` runs.
 
 The action reads the target branch tip for open PRs and the first parent of
 `merge_commit_sha` for merged PRs. For a multi-commit rebase, that parent can

@@ -864,7 +864,7 @@ function labelCheck(previous) {
   return f;
 }
 
-test('respect manual removal across edits and merge, but force label sync on manual dispatch', async () => {
+test('respect manual removal across edits, merge, and manual dispatch', async () => {
   let previous;
   let runId = defaultRunId;
   for (const action of ['opened', 'edited', 'reopened', 'ready_for_review', 'closed', 'workflow_dispatch']) {
@@ -881,8 +881,7 @@ test('respect manual removal across edits and merge, but force label sync on man
     f.api.closing = () => closing(page(issues));
     f.api.projects = () => projects(['I7', page([item('26.10')])], ['I8', page([item('26.12')])]);
     await f.run('version_mismatch');
-    const add = action === 'opened' || action === 'workflow_dispatch';
-    assert.equal(f.requests('addLabels').length, add ? 1 : 0);
+    assert.equal(f.requests('addLabels').length, action === 'opened' ? 1 : 0);
     previous = f.written(previous ? 'updateComment' : 'createComment');
     assert.match(previous, /<!-- roadmap-label-state:v1:\{.*\} -->/);
   }

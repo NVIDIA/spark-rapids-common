@@ -797,8 +797,8 @@ function labelStateMarker({missingRoadmapLabel, checkVersionMatch}, project, res
 async function syncMissingRoadmapLabel(pr, existing, comment, labelState) {
   const {github, repo, number, missingRoadmapLabel: label} = pr;
   if (labelState && !existing) {
-    // Respect a manual removal until the failure changes or a maintainer dispatches a check.
-    if (pr.eventName === 'pull_request_target' && comment?.body.includes(labelState)) return;
+    // Respect a manual removal until the failure state or label configuration changes.
+    if (comment?.body.includes(labelState)) return;
     await github.rest.issues.addLabels({...repo, issue_number: number, labels: [label]});
   }
   if (!labelState && existing) {
