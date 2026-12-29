@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Pre-merge issue Roadmap check
+# Issue Roadmap check
 
 This composite action checks only closing issues in the PR's base repository.
 It skips cross-repository issues, including issues transferred elsewhere.
@@ -42,11 +42,10 @@ The same rules apply to every base branch after deduplication.
   `? - Needs Triage` and issues closed as `COMPLETED`, including backports to `release/*`.
   Issues outside the project count as missing. The action never assigns a Roadmap.
 
-Invalid links and missing Roadmaps both fail the job and appear in one sticky
+Invalid links, missing Roadmaps and version mismatches fail the job and appear in one sticky
 PR comment. A passing check updates an existing reminder and otherwise stays
-silent. The comment shows the last completed check. Errors before publication
-leave any existing comment unchanged, even if it shows 🟢. A subsequent label
-update can still fail the job.
+silent. The comment shows the last completed check. Label updates run before
+comment publication. If a label update fails, the previous comment stays unchanged.
 
 After correcting the links or Roadmaps, use GitHub Actions **Re-run** to
 refresh the comment. Both **Re-run** and `workflow_dispatch` require repository
@@ -60,8 +59,9 @@ write access. If you lack write access, ask a maintainer to rerun the check.
 | `project-token` | Required | Use a separate read-only secret such as `PROJECT_READ_TOKEN` with access to the project and eligible issues. |
 | `project-url` | `https://github.com/orgs/NVIDIA/projects/4` | GitHub.com organization or user project URL. |
 | `invalid-issue-labels` | `duplicate,wontfix,invalid` | Replace the default list with comma- or newline-separated label names. |
-| `missing-roadmap-label` | Empty | Optional PR label for missing Roadmaps. |
-| `suggest-version` | `true` | Set to `false` to omit the optional `Current target branch version` column. |
+| `missing-roadmap-label` | Empty | Optional PR label for missing or mismatched Roadmaps. |
+| `suggest-version` | `true` | Show the target branch version in comments even when version matching is off. |
+| `check-version-match` | `false` | Require an exact `YY.MM` match and show the resolved version even if `suggest-version` is `false`. |
 | `pr-number` | Empty | Required for manual runs. Supply a positive decimal PR number without spaces or leading zeros. |
 
 Label names can contain spaces and punctuation, but no control characters,
@@ -72,26 +72,38 @@ The action still checks closure reasons.
 
 Leave `missing-roadmap-label` empty to disable PR labeling. With the existing
 `pull-requests: write` permission, the action adds the label if any valid closing
-issue lacks a Roadmap, even alongside invalid links, and removes it otherwise.
+issue has a missing or mismatched Roadmap, even alongside invalid links, and
+removes it otherwise.
 With the sample permissions, the label must already exist in the target repository.
+Automatic checks respect manual removal while the recorded issues, Roadmaps,
+target version and label configuration remain unchanged, even after merge.
+Use `workflow_dispatch` to force label synchronization.
 
-When enabled, the target branch version comes from the direct project version
-in `pom.xml` at `base.sha`. For `NVIDIA/cudf-spark` targeting `gh-pages`, it
-comes from the release heading in `docs/download.md`. An unavailable or
-ambiguous version omits the column. The target branch `YY.MM` never affects the
-result. The action omits the column if the runner lacks `python3` to parse
-`pom.xml`.
+The action reads the target branch tip for open PRs and the first parent of
+`merge_commit_sha` for merged PRs. For a multi-commit rebase, that parent can
+be an earlier commit from the same PR. It extracts `YY.MM` from the top-level
+`pom.xml` version using `python3`, or from the release heading in `docs/download.md`
+for `NVIDIA/cudf-spark` targeting `gh-pages`. With `check-version-match` enabled,
+a missing branch or file, an unreadable version or unavailable `python3` triggers
+a warning and only the nonempty check runs. API failures such as 403 or 5xx and
+invalid merge history fail the job. With suggestions alone, lookup failures
+simply omit the version column.
+
+The trimmed Roadmap must match exactly when checked. For example, `26.12.1`
+does not match `26.12`. Backports, forward-ports and follow-ups that reuse an
+issue across releases can therefore report an intentional mismatch.
 
 ## Output
 
 | `result` | Workflow job | Meaning |
 | --- | --- | --- |
-| `passed` | Success | All closing issue links are valid and every issue has a Roadmap. |
-| `invalid_issue` | Failed | At least one closing issue link is invalid. This result takes precedence if other issues also lack a Roadmap. |
+| `passed` | Success | All closing issue links are valid and their Roadmaps passed the applicable checks. |
+| `invalid_issue` | Failed | At least one closing issue link is invalid. This takes precedence over missing and mismatched Roadmaps. |
 | `no_issues` | Success | No eligible closing issues were found. The project token was unused. |
-| `missing` | Failed | At least one issue needs a Roadmap. Update the project and rerun the workflow. |
-| `skipped` | Success | The event is ineligible, the PR is missing or closed, the base branch or body changed before a comment write, or an automatic run found `[bot]` in the title. |
-| `error` | Failed | Errors before publication (e.g., a failed API read or exceeding the 20-reference limit) leave the comment unchanged. A failed label update does not undo a published comment. |
+| `missing` | Failed | At least one issue needs a Roadmap. This takes precedence over version mismatches. |
+| `version_mismatch` | Failed | At least one Roadmap differs from the target branch version. |
+| `skipped` | Success | The event or PR is ineligible, the PR state, base branch or body changed before a write, or an automatic run found `[bot]` in the title. |
+| `error` | Failed | A required API call or validation failed. Errors before publication leave the comment unchanged. |
 
 ## Caller workflow
 
@@ -105,23 +117,25 @@ valid link requires a Roadmap check.
 
 The job grants the repository token PR read and comment write access
 (`pull-requests: write`) and issue read access (`issues: read`). Omit
-`contents: read` when `suggest-version` is disabled.
+`contents: read` only when both `suggest-version` and `check-version-match` are disabled.
 
-To limit automatic checks to PRs targeting `main` or `release/*`, add
+With `check-version-match` enabled, we recommend limiting automatic checks to
+PRs targeting `main` or `release/*`. Add
 `branches: [main, 'release/*']` under `pull_request_target`. The `release/*`
 pattern matches one level below `release/` (e.g., `release/26.12`). The filter
 does not apply to manual `workflow_dispatch` runs.
 
-Maintainers can run `workflow_dispatch` from `main` with `pr_number` after
-GitHub's 30-day rerun window or after changing linked issues in the PR's
+The `closed` event checks merged PRs only. After merge, rerun that check or
+use `workflow_dispatch` from `main` with `pr_number`. Manual dispatch also works
+after GitHub's 30-day rerun window or after changing linked issues in the PR's
 **Development** sidebar. Sidebar edits do not trigger `pull_request_target`.
 
 ```yaml
-name: Pre-merge issue Roadmap check
+name: Issue Roadmap check
 
 on:
   pull_request_target:
-    types: [opened, edited, reopened, ready_for_review]
+    types: [opened, edited, reopened, ready_for_review, closed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -134,7 +148,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_target' &&
-       !contains(github.event.pull_request.title, '[bot]'))
+       !contains(github.event.pull_request.title, '[bot]') &&
+       ((github.event.action == 'closed' &&
+         github.event.pull_request.merged == true) ||
+        github.event.pull_request.state == 'open'))
     concurrency:
       group: issue-roadmap-check-${{ github.event.pull_request.number || inputs.pr_number }}
       cancel-in-progress: true

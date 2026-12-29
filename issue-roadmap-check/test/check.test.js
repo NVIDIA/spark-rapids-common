@@ -24,6 +24,8 @@ const repo = 'NVIDIA/cudf-spark';
 const prUrl = `https://github.com/${repo}/pull/123`;
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
+const tip = 'c'.repeat(40);
+const merge = 'd'.repeat(40);
 const marker = '<!-- issue-roadmap-reminder:v1 -->';
 const bot = 'github-actions[bot]';
 const defaultWorkflow = 'Pre-merge issue Roadmap check';
@@ -65,14 +67,29 @@ function http(status) {
   return Object.assign(new Error('github-secret'), {status});
 }
 
+function versionFile(text = '<project><version>26.12.0-SNAPSHOT</version></project>') {
+  return {type: 'file', encoding: 'base64', content: Buffer.from(text).toString('base64')};
+}
+
+function markMerged(f) {
+  Object.assign(f.pr, {state: 'closed', merged: true, merge_commit_sha: merge});
+  Object.assign(f.context.payload, {action: 'closed', pull_request: structuredClone(f.pr)});
+}
+
+function dispatch(f) {
+  f.context.eventName = 'workflow_dispatch';
+  f.context.payload = {};
+  f.env.PR_NUMBER = '123';
+}
+
 function fixture() {
-  const pr = {number: 123, state: 'open', user: {type: 'User'}, head: {sha: head}, base: {sha: base, ref: 'main'},
-    body: '', html_url: prUrl, title: 'Human PR'};
+  const pr = {number: 123, state: 'open', merged: false, user: {type: 'User'}, head: {sha: head},
+    base: {sha: base, ref: 'main'}, body: '', html_url: prUrl, title: 'Human PR'};
   const context = {
     eventName: 'pull_request_target',
     workflow: defaultWorkflow,
     runId: defaultRunId,
-    payload: {number: 123, action: 'opened', pull_request: pr},
+    payload: {number: 123, action: 'opened', pull_request: structuredClone(pr)},
   };
   const env = {GITHUB_REPOSITORY: repo, PROJECT_TOKEN: 'project-secret'};
   const calls = [];
@@ -93,6 +110,8 @@ function fixture() {
     closing: () => closing(page([issue()])),
     resolveIssue: ({variables: {number}}) => resolved(issue(number)),
     projects: () => projects(['I7', page([item()])]),
+    getRef: () => ({ref: 'refs/heads/' + pr.base.ref, object: {type: 'commit', sha: tip}}),
+    getCommit: () => ({parents: [{sha: tip}]}),
     getContent: () => { throw http(404); },
     createComment: () => comment(),
     updateComment: () => ({}),
@@ -124,6 +143,7 @@ function fixture() {
       },
       rest: {
         pulls: {get: rest('get')},
+        git: {getRef: rest('getRef'), getCommit: rest('getCommit')},
         issues: {listComments: rest('listComments'), createComment: rest('createComment', 'POST'),
           updateComment: rest('updateComment', 'PATCH'), addLabels: rest('addLabels', 'POST'),
           removeLabel: rest('removeLabel', 'DELETE')},
@@ -149,9 +169,14 @@ function fixture() {
       wait: async ms => waits.push(ms)});
     assert.equal(result, expected, errors.join('\n') || undefined);
     assert.deepEqual(outputs, [['result', expected]]);
-    assert.equal(errors.length, ['error', 'invalid_issue', 'missing'].includes(expected) ? 1 : 0);
+    assert.equal(errors.length, ['error', 'invalid_issue', 'missing', 'version_mismatch'].includes(expected) ? 1 : 0);
     if (expected === 'invalid_issue') assert.match(errors[0], /invalid closing issue/i);
-    if (expected === 'missing') assert.equal(errors[0], 'One or more linked closing issues need a Roadmap.');
+    if (expected === 'missing') assert.match(errors[0], /^One or more linked closing issues need a Roadmap\./);
+    if (expected === 'version_mismatch') assert.match(errors[0], /do not match the target branch version/);
+    assert.ok(requests('get').length <= 2);
+    assert.ok(requests('getRef').length + requests('getCommit').length <= 1);
+    assert.ok(requests('getContent').length <= 1);
+    assert.ok(requests('createComment').length + requests('updateComment').length <= 1);
     assert.doesNotMatch([...errors, ...warnings].join('\n'), /github-secret|project-secret/);
     assert.ok(clients.length <= 1);
     if (clients.length) assert.equal(clients[0].token, 'project-secret');
@@ -185,6 +210,8 @@ function fixture() {
         assert.equal(vars.owner + '/' + vars.repo, repo);
         if (name === 'closing') assert.equal(vars.number, 123);
         if (name === 'get') assert.equal(vars.pull_number, 123);
+        if (name === 'getRef') assert.equal(vars.ref, 'heads/' + pr.base.ref);
+        if (name === 'getCommit') assert.equal(vars.commit_sha, merge);
         if (['listComments', 'createComment', 'addLabels', 'removeLabel'].includes(name)) {
           assert.equal(vars.issue_number, 123);
         }
@@ -212,11 +239,13 @@ test('github-script uses the repository token, enables built-in retries and retu
   assert.match(action,
     /invalid-issue-labels:\s+description: .+\s+required: false\s+default: 'duplicate,wontfix,invalid'/);
   assert.ok(action.includes('INVALID_ISSUE_LABELS: ${{ inputs.invalid-issue-labels }}'));
+  assert.match(action, /check-version-match:\s+description: .+\s+required: false\s+default: 'false'/);
+  assert.ok(action.includes('CHECK_VERSION_MATCH: ${{ inputs.check-version-match }}'));
   assert.match(action, /debug: false/);
   assert.match(action, /retries: 3/);
   assert.match(action, /retry-exempt-status-codes: 400,401,403,404,409,422/);
   assert.match(action, /result-encoding: string/);
-  assert.match(action, /Check outcome .*invalid_issue/);
+  assert.match(action, /Check outcome .*invalid_issue.*version_mismatch/);
   assert.match(action, /return await check\(\{github, getOctokit, context, core,/);
   assert.doesNotMatch(action, /status-context|cooldown-seconds/);
   assert.doesNotMatch(action.split('script: |')[1], /\$\{\{/);
@@ -250,6 +279,7 @@ test('title-only PR edits still fail when a linked issue has no Roadmap', async 
 test('unrelated events skip before making requests', async () => {
   for (const [eventName, payload] of [
     ['pull_request_target', {action: 'closed'}],
+    ['pull_request_target', {action: 'closed', number: 123, pull_request: {merged: false}}],
     ['issue_comment', {action: 'edited', issue: {number: 123, pull_request: {url: prUrl}}}],
     ['pull_request', {action: 'opened', number: 123}],
   ]) {
@@ -267,6 +297,46 @@ test('skip PRs with [bot] in the live title, closed PRs and missing PRs', async 
     f.api.get = () => { if (!change) throw http(404); return {...f.pr, ...change}; };
     await f.run('skipped');
     assert.equal(f.calls.length, 1);
+  }
+});
+
+test('only merged close events and manual runs can check a merged PR', async () => {
+  for (const [action, state, merged] of [
+    ['closed', 'open', false], ['closed', 'closed', false], ['edited', 'closed', true],
+    ['workflow_dispatch', 'closed', false],
+  ]) {
+    const f = fixture();
+    markMerged(f);
+    Object.assign(f.pr, {state, merged});
+    f.context.payload.action = action;
+    if (action === 'workflow_dispatch') dispatch(f);
+    await f.run('skipped');
+    assert.equal(f.calls.length, 1);
+  }
+
+  const f = fixtureWithPullChange({state: 'closed', merged: true});
+  dispatch(f);
+  f.env.MISSING_ROADMAP_LABEL = 'missing';
+  f.pr.labels = [];
+  await f.run('skipped');
+  assert.deepEqual([...f.requests('addLabels'), ...f.requests('createComment')], []);
+});
+
+test('recheck empty default branch links only once after merge when there is a hint or reminder', async () => {
+  for (const [body, reminder, indexed, waits] of [
+    ['Fixes #7', false, false, [2000]], ['', true, true, [2000]], ['', false, false, []],
+  ]) {
+    const f = fixture();
+    markMerged(f);
+    f.pr.body = body;
+    if (reminder) f.api.listComments = () => [comment()];
+    f.api.closing = () => closing(page(indexed && f.requests('closing').length > 1 ? [issue()] : []));
+    await f.run(indexed ? 'missing' : 'no_issues');
+    assert.deepEqual(f.waits, waits);
+    if (indexed) {
+      assert.match(f.written(), /This PR has been merged/);
+      assert.doesNotMatch(f.written(), /before merging/);
+    }
   }
 });
 
@@ -302,7 +372,7 @@ test('invalid inputs fail before accessing project data', async () => {
     ['GITHUB_REPOSITORY', 'NVIDIA/..'], ['GITHUB_REPOSITORY', 'NVIDIA/repo/path'],
     ['PROJECT_URL', 'https://github.com@evil.example/orgs/NVIDIA/projects/4'],
     ['PROJECT_URL', 'https://github.com/orgs/NVIDIA/projects/04'],
-    ['SUGGEST_VERSION', 'unknown'], ['PROJECT_TOKEN', ''],
+    ['SUGGEST_VERSION', 'unknown'], ['CHECK_VERSION_MATCH', 'yes'], ['PROJECT_TOKEN', ''],
   ]) {
     const f = fixture();
     f.env[key] = value;
@@ -310,7 +380,7 @@ test('invalid inputs fail before accessing project data', async () => {
     assert.deepEqual(f.clients, []);
     if (key.startsWith('GITHUB_')) assert.deepEqual(f.calls, []);
   }
-  for (const mutate of [pr => { pr.head.sha = 'invalid'; }, pr => { pr.base.ref = ''; }]) {
+  for (const mutate of [pr => { pr.head.sha = 'invalid'; }, pr => { pr.base.ref = ''; }, pr => { pr.merged = 'false'; }]) {
     const f = fixture();
     mutate(f.pr);
     await f.run('error');
@@ -778,8 +848,116 @@ test('stop on earlier failures and ignore only a 404 on label removal', async ()
     f.api[method] = () => { throw http(status); };
     await f.run(result);
     assert.equal(f.requests(method).length, 1);
-    assert.equal(f.requests('addLabels').length, method === 'addLabels' ? 1 : 0);
+    assert.equal(f.requests('addLabels').length, ['addLabels', 'createComment'].includes(method) ? 1 : 0);
+    if (method !== 'createComment') assert.deepEqual(f.requests('createComment'), []);
   }
+});
+
+function labelCheck(previous) {
+  const f = fixture();
+  f.env.MISSING_ROADMAP_LABEL = 'Needs Roadmap';
+  f.env.CHECK_VERSION_MATCH = 'true';
+  f.pr.labels = [];
+  if (previous) f.api.listComments = () => [comment(previous)];
+  f.api.getContent = () => versionFile();
+  f.api.projects = () => projects(['I7', page([item('26.10')])]);
+  return f;
+}
+
+test('respect manual removal across edits and merge, but force label sync on manual dispatch', async () => {
+  let previous;
+  let runId = defaultRunId;
+  for (const action of ['opened', 'edited', 'reopened', 'ready_for_review', 'closed', 'workflow_dispatch']) {
+    const f = labelCheck(previous);
+    f.context.payload.action = action;
+    f.context.runId = runId++;
+    if (action === 'closed' || action === 'workflow_dispatch') markMerged(f);
+    if (action === 'workflow_dispatch') {
+      dispatch(f);
+      f.pr.title = '[bot] Update';
+    }
+    f.env.SUGGEST_VERSION = previous ? 'false' : 'true';
+    const issues = previous ? [issue(8), {...issue(), title: 'Changed | title'}] : [issue(), issue(8)];
+    f.api.closing = () => closing(page(issues));
+    f.api.projects = () => projects(['I7', page([item('26.10')])], ['I8', page([item('26.12')])]);
+    await f.run('version_mismatch');
+    const add = action === 'opened' || action === 'workflow_dispatch';
+    assert.equal(f.requests('addLabels').length, add ? 1 : 0);
+    previous = f.written(previous ? 'updateComment' : 'createComment');
+    assert.match(previous, /<!-- roadmap-label-state:v1:\{.*\} -->/);
+  }
+});
+
+test('respect manual label removal when only the suggested version changes', async () => {
+  let original;
+  for (const [suggest, content] of [
+    ['true', versionFile()], ['false', versionFile()], ['true', http(503)],
+    ['true', versionFile('<project><version>27.02</version></project>')],
+  ]) {
+    const f = labelCheck(original);
+    f.env.CHECK_VERSION_MATCH = 'false';
+    f.env.SUGGEST_VERSION = suggest;
+    f.api.projects = () => projects(['I7', page([item()])]);
+    f.api.getContent = () => content instanceof Error ? Promise.reject(content) : content;
+    await f.run('missing');
+    assert.equal(f.requests('addLabels').length, original ? 0 : 1);
+    original ??= f.written('createComment');
+  }
+});
+
+test('keep label and Roadmap values inside the JSON comment without losing their original text', async () => {
+  const f = labelCheck();
+  f.env.MISSING_ROADMAP_LABEL = 'Needs --> <label>';
+  const value = '26.10 ---> <b>text</b> <!-- \\u003c';
+  f.api.projects = () => projects(['I7', page([item(value)])]);
+  await f.run('version_mismatch');
+  const [, json] = /<!-- roadmap-label-state:v1:(.*) -->/.exec(f.written('createComment'));
+  assert.doesNotMatch(json, /--|[<>]/);
+  const state = JSON.parse(json);
+  assert.equal(state.label, 'needs --> <label>');
+  assert.deepEqual(state.issues, [[7, 'mismatch', value]]);
+});
+
+test('restore the label for changed failures, configuration, or an unrecognized marker', async () => {
+  const first = labelCheck();
+  first.pr.labels = [{name: 'needs ROADMAP'}];
+  await first.run('version_mismatch');
+  assert.deepEqual(first.requests('addLabels'), []);
+  const body = first.written('createComment');
+  assert.match(body, /roadmap-label-state/);
+  for (const change of [
+    f => { f.api.getContent = () => versionFile('<project><version>27.02</version></project>'); },
+    f => { f.api.projects = () => projects(['I7', page([item('26.08')])]); },
+    f => {
+      f.api.closing = () => closing(page([issue(), issue(9)]));
+      f.api.projects = () => projects(['I7', page([item('26.10')])], ['I9', page([item('26.08')])]);
+    },
+    f => { f.env.MISSING_ROADMAP_LABEL = 'New label'; },
+    f => { f.api.listComments = () => [comment(marker)]; },
+    f => { f.api.listComments = () => [comment(body.replace('v1:', 'broken:'))]; },
+  ]) {
+    const f = labelCheck(body);
+    change(f);
+    await f.run('version_mismatch');
+    assert.deepEqual(f.requests('addLabels')[0].labels, [f.env.MISSING_ROADMAP_LABEL]);
+  }
+  const fixed = labelCheck(body);
+  fixed.pr.labels = first.pr.labels;
+  fixed.api.projects = () => projects(['I7', page([item('26.12')])]);
+  await fixed.run('passed');
+  assert.equal(fixed.requests('removeLabel')[0].name, 'needs ROADMAP');
+  assert.doesNotMatch(fixed.written(), /roadmap-label-state|version mismatch/);
+});
+
+test('failed label updates leave the previous comment intact so reruns retry the write', async () => {
+  const failed = labelCheck(marker);
+  failed.api.addLabels = () => { throw http(500); };
+  await failed.run('error');
+  assert.deepEqual(failed.requests('updateComment'), []);
+  const retry = labelCheck(marker);
+  await retry.run('version_mismatch');
+  assert.deepEqual(retry.calls.slice(-2).map(call => call.name), ['addLabels', 'updateComment']);
+  assert.match(retry.written(), /roadmap-label-state/);
 });
 
 test('a head-only push still allows creating and updating the sticky comment', async () => {
@@ -968,7 +1146,7 @@ test('reject empty follow-up pages, repeated cursors, duplicate IDs and a change
   }
 });
 
-test('read target branch version only from the trusted base SHA', async () => {
+test('read the live target branch tip even when the PR base SHA is stale', async () => {
   for (const [ref, path, text] of [
     ['main', 'pom.xml', '<project><version>26.12</version></project>'],
     ['main', 'pom.xml', '<project xmlns="http://maven.apache.org/POM/4.0.0">' +
@@ -977,21 +1155,91 @@ test('read target branch version only from the trusted base SHA', async () => {
   ]) {
     const f = fixture();
     f.pr.base.ref = ref;
-    f.api.getContent = () => ({type: 'file', encoding: 'base64', content: Buffer.from(text).toString('base64')});
+    f.api.getContent = () => versionFile(text);
     await f.run('missing');
-    assert.deepEqual(f.requests('getContent').map(p => [p.path, p.ref]), [[path, base]]);
+    assert.equal(f.requests('getRef').length, 1);
+    assert.deepEqual(f.requests('getContent').map(p => [p.path, p.ref]), [[path, tip]]);
     const body = f.written('createComment');
     assert.ok(body.includes('| Linked Issue | Current Roadmap | Current target branch version |'));
     assert.match(body, /26\.12/);
   }
 });
 
+test('use the first merge parent for squash and merge commits and refresh the rerun link', async () => {
+  for (const parents of [[{sha: tip}], [{sha: tip}, {sha: head}]]) {
+    const f = labelCheck(marker + '\n' + defaultRunUrl);
+    markMerged(f);
+    f.context.runId++;
+    f.api.getCommit = () => ({parents});
+    await f.run('version_mismatch');
+    assert.deepEqual(f.waits, []);
+    assert.deepEqual(f.requests('getRef'), []);
+    assert.equal(f.requests('getCommit').length, 1);
+    assert.equal(f.requests('getContent')[0].ref, tip);
+    const body = f.written();
+    assert.match(body, /This PR has been merged/);
+    assert.match(body, /26\.10 \(version mismatch\) \| 26\.12/);
+    assert.ok(body.includes('/actions/runs/' + f.context.runId) && !body.includes(defaultRunUrl));
+    assert.doesNotMatch(body, /before merging/);
+  }
+});
+
+test('version matching overrides display settings and compares the entire trimmed Roadmap', async () => {
+  for (const [check, suggest, value, result] of [
+    ['false', 'false', '26.10', 'passed'], ['false', 'true', '26.10', 'passed'],
+    ['TRUE', 'false', ' 26.12 ', 'passed'], ['true', 'true', '26.12.1', 'version_mismatch'],
+    ['true', 'false', '26.10', 'version_mismatch'], ['true', 'true', 'Future', 'version_mismatch'],
+  ]) {
+    const f = fixture();
+    f.env.CHECK_VERSION_MATCH = check;
+    f.env.SUGGEST_VERSION = suggest;
+    f.api.projects = () => projects(['I7', page([item(value)])]);
+    f.api.getContent = () => versionFile();
+    await f.run(result);
+    assert.equal(f.requests('getContent').length, check === 'false' ? 0 : 1);
+    if (result === 'passed') assert.deepEqual(f.requests('createComment'), []);
+    else {
+      const body = f.written('createComment');
+      assert.match(body, /🔴.*Issue Roadmap check/);
+      assert.ok(body.includes(`${value} (version mismatch) | 26.12 |`));
+      assert.doesNotMatch(body, /roadmap-label-state/);
+    }
+  }
+});
+
+test('skip version and project reads when there are no valid links, even with matching enabled', async () => {
+  for (const issues of [[], [{...issue(), state: 'CLOSED', stateReason: 'DUPLICATE'}]]) {
+    const f = fixture();
+    f.env.CHECK_VERSION_MATCH = 'true';
+    f.api.closing = () => closing(page(issues));
+    await f.run(issues.length ? 'invalid_issue' : 'no_issues');
+    assert.deepEqual([...f.clients, ...f.requests('getRef'), ...f.requests('getContent')], []);
+  }
+});
+
+test('report mixed failures in priority order and append the mismatch note after escaping and truncation', async () => {
+  const invalid = {...issue(9), state: 'CLOSED', stateReason: 'NOT_PLANNED'};
+  for (const includeInvalid of [false, true]) {
+    const f = labelCheck();
+    f.api.closing = () => closing(page(includeInvalid ? [issue(), issue(8), invalid] : [issue(), issue(8)]));
+    f.api.projects = () => projects(['I7', page([])], ['I8', page([item('<x>|' + 'a'.repeat(170))])]);
+    await f.run(includeInvalid ? 'invalid_issue' : 'missing');
+    const body = f.written('createComment');
+    assert.match(f.errors[0], /need a Roadmap.*do not match/);
+    assert.match(body, /Not set \| 26\.12/);
+    assert.ok(body.includes('&lt;x&gt;\\|' + 'a'.repeat(153) + '... (version mismatch) | 26.12 |'));
+    if (includeInvalid) assert.match(body, /Invalid link \(closed as not planned\) \| —/);
+    assert.equal(f.requests('addLabels').length, 1);
+  }
+});
+
 test('omit disabled or unsafe target branch versions without fetching contents', async () => {
   for (const sha of [head, head.toUpperCase(), '', 'main', base]) {
     const f = fixture();
-    f.pr.base.sha = sha;
+    f.api.getRef = () => ({ref: 'refs/heads/main', object: {type: 'commit', sha}});
     if (sha === base) f.env.SUGGEST_VERSION = 'false';
     await f.run('missing');
+    if (sha === base) assert.deepEqual(f.requests('getRef'), []);
     assert.deepEqual(f.requests('getContent'), []);
     assert.ok(!f.written('createComment').includes('Current target branch'));
   }
@@ -1014,6 +1262,47 @@ test('missing, invalid and ambiguous target branch versions have no effect on th
     const body = f.written('createComment');
     assert.ok(body.includes('| Linked Issue | Current Roadmap |'));
     assert.doesNotMatch(body, /Current target branch|Suggested|Open Link/);
+  }
+});
+
+test('warn and check only for nonempty Roadmaps when the branch or version file is unavailable', async () => {
+  for (const [method, response] of [
+    ['getRef', http(404)], ['getRef', [{ref: 'refs/heads/main-other'}]], ['getContent', http(404)],
+    ['getContent', {type: 'dir'}], ['getContent', versionFile('<broken')],
+    ['getContent', versionFile('<project><version>26.12</version><version>27.02</version></project>')],
+  ]) {
+    const f = labelCheck(marker);
+    f.api[method] = () => response instanceof Error ? Promise.reject(response) : response;
+    await f.run('passed');
+    assert.equal(f.warnings.length, 1);
+    assert.doesNotMatch(f.written(), /Current target branch|version mismatch/);
+    if (method === 'getRef') assert.deepEqual(f.requests('getContent'), []);
+  }
+});
+
+test('fail before writes on untrusted SHAs or API errors only when version matching is enabled', async () => {
+  const failures = [http(403), http(429), http(503), new TypeError('github-secret'), new Error('timeout')];
+  for (const [method, cases] of [
+    ['getRef', [...failures, {ref: 'refs/heads/other', object: {type: 'commit', sha: tip}},
+      {ref: 'refs/heads/main', object: {type: 'tag', sha: tip}},
+      {ref: 'refs/heads/main', object: {type: 'commit', sha: head}}]],
+    ['getCommit', [...failures, http(404), null, {parents: []}, {parents: [{sha: 'main'}]}]],
+    ['getContent', failures],
+    ['merge_commit_sha', [undefined, 'invalid']],
+  ]) {
+    for (const response of cases) {
+      for (const enabled of [true, false]) {
+        const f = labelCheck(marker);
+        f.pr.labels = [{name: 'Needs Roadmap'}];
+        f.env.CHECK_VERSION_MATCH = String(enabled);
+        if (method === 'getCommit' || method === 'merge_commit_sha') markMerged(f);
+        if (method === 'merge_commit_sha') f.pr.merge_commit_sha = response;
+        else f.api[method] = () => response instanceof Error ? Promise.reject(response) : response;
+        await f.run(enabled ? 'error' : 'passed');
+        if (enabled) assert.deepEqual([...f.requests('updateComment'), ...f.requests('removeLabel')], []);
+        else assert.doesNotMatch(f.written(), /Current target branch/);
+      }
+    }
   }
 });
 

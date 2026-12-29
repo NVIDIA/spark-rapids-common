@@ -30,20 +30,24 @@ inputs:
     required: false
     default: 'duplicate,wontfix,invalid'
   missing-roadmap-label:
-    description: Optional PR label added when a valid closing issue lacks a Roadmap and removed otherwise.
+    description: Optional PR label for missing or mismatched Roadmaps.
     required: false
     default: ''
   suggest-version:
     description: Show the target branch version when available
     required: false
     default: 'true'
+  check-version-match:
+    description: Require each Roadmap to match the target branch version when available
+    required: false
+    default: 'false'
   pr-number:
     description: Pull request number for workflow_dispatch
     required: false
     default: ''
 outputs:
   result:
-    description: Check outcome (passed, invalid_issue, missing, no_issues, skipped or error)
+    description: Check outcome (passed, invalid_issue, missing, version_mismatch, no_issues, skipped or error)
     value: ${{ steps.check.outputs.result }}
 runs:
   using: composite
@@ -58,6 +62,7 @@ runs:
         INVALID_ISSUE_LABELS: ${{ inputs.invalid-issue-labels }}
         MISSING_ROADMAP_LABEL: ${{ inputs.missing-roadmap-label }}
         SUGGEST_VERSION: ${{ inputs.suggest-version }}
+        CHECK_VERSION_MATCH: ${{ inputs.check-version-match }}
         PR_NUMBER: ${{ inputs.pr-number }}
       with:
         github-token: ${{ inputs.github-token }}
