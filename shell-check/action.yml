@@ -81,6 +81,6 @@ runs:
       uses: ludeeus/action-shellcheck@master
       with:
         # Upgrade after consumer scripts pass the new checks.
-        version: v0.11.0
+        version: v0.12.0
       env:
         SHELLCHECK_OPTS: ${{ env.SHELLCHECK_OPTS }}
