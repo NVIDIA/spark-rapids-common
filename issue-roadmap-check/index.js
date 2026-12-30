@@ -48,6 +48,7 @@ function optionsFromEnv(env) {
     invalidIssueLabels: env.INVALID_ISSUE_LABELS ?? 'duplicate,wontfix,invalid',
     missingRoadmapLabel: env.MISSING_ROADMAP_LABEL ?? '',
     suggestVersion: env.SUGGEST_VERSION ?? 'true',
+    checkVersionMatch: env.CHECK_VERSION_MATCH ?? 'false',
     prNumber: env.PR_NUMBER,
   };
 }
@@ -126,6 +127,11 @@ function parseMissingRoadmapLabel(value) {
   return name || null;
 }
 
+function booleanInput(value, name) {
+  ensure(typeof value === 'string' && /^(true|false)$/i.test(value), `Invalid ${name}.`);
+  return value.toLowerCase() === 'true';
+}
+
 function eventNumber({eventName, payload}, options) {
   const {action} = payload;
   if (eventName === 'workflow_dispatch') {
@@ -133,7 +139,9 @@ function eventNumber({eventName, payload}, options) {
     return Number(options.prNumber);
   }
   if (eventName !== 'pull_request_target') return null;
-  if (!['opened', 'edited', 'reopened', 'ready_for_review', 'synchronize'].includes(action)) return null;
+  if (action === 'closed') {
+    if (payload.pull_request?.merged !== true) return null;
+  } else if (!['opened', 'edited', 'reopened', 'ready_for_review', 'synchronize'].includes(action)) return null;
   const number = payload.number ?? payload.pull_request?.number;
   ensure(positive(number), 'Invalid event PR number.');
   return number;
@@ -528,14 +536,35 @@ function pomVersion(text) {
   }
 }
 
-async function suggestedVersion(github, repo, pull) {
+function absentOn404(error) {
+  if (error.status !== 404) throw error;
+  return null;
+}
+
+// The PR's base.sha can predate a release cut, even after the PR is merged.
+async function targetVersionSha({github, repo, pull}) {
+  if (pull.merged) {
+    const sha = pull.merge_commit_sha;
+    ensure(nonempty(sha) && shaPattern.test(sha), 'Invalid merge commit SHA.');
+    const {data} = await github.rest.git.getCommit({...repo, commit_sha: sha});
+    const parent = data?.parents?.[0]?.sha;
+    ensure(Array.isArray(data?.parents) && nonempty(parent) && shaPattern.test(parent),
+      'Invalid first parent of the merge commit.');
+    return parent;
+  }
+
+  const ref = 'heads/' + pull.base.ref;
+  const response = await github.rest.git.getRef({...repo, ref}).catch(absentOn404);
+  if (!response || Array.isArray(response.data)) return null;
+  const {data} = response;
+  ensure(data?.ref === 'refs/' + ref && data.object?.type === 'commit' &&
+    nonempty(data.object.sha) && shaPattern.test(data.object.sha), 'Invalid target branch reference.');
+  return data.object.sha;
+}
+
+function parseVersionFile(data, pages) {
   try {
-    const {sha, ref} = pull.base;
-    if (!shaPattern.test(sha) || sha.toLowerCase() === pull.head.sha.toLowerCase()) return null;
-    const pages = repo.owner === 'NVIDIA' && repo.repo === 'cudf-spark' && ref === 'gh-pages';
-    const path = pages ? 'docs/download.md' : 'pom.xml';
-    const {data} = await github.rest.repos.getContent({...repo, path, ref: sha});
-    if (data.type !== 'file' || data.encoding !== 'base64') return null;
+    if (data?.type !== 'file' || data.encoding !== 'base64') return null;
     const encoded = data.content.replace(/\s/g, '');
     const bytes = Buffer.from(encoded, 'base64');
     if (bytes.toString('base64') !== encoded) return null;
@@ -544,9 +573,27 @@ async function suggestedVersion(github, repo, pull) {
     const releases = [...text.matchAll(/^## Release v(\d{2}\.(?:0[1-9]|1[0-2]))\.\d+[ \t]*$/gm)];
     return releases.length === 1 ? releases[0][1] : null;
   } catch {
-    // The target branch version never affects the check.
     return null;
   }
+}
+
+async function readTargetVersion(pr, core) {
+  const {github, repo, pull, checkVersionMatch} = pr;
+  try {
+    const sha = await targetVersionSha(pr);
+    if (sha) {
+      ensure(sha.toLowerCase() !== pull.head.sha.toLowerCase(), 'Target version SHA matches the PR head.');
+      const pages = repo.owner === 'NVIDIA' && repo.repo === 'cudf-spark' && pull.base.ref === 'gh-pages';
+      const path = pages ? 'docs/download.md' : 'pom.xml';
+      const file = await github.rest.repos.getContent({...repo, path, ref: sha}).catch(absentOn404);
+      const version = parseVersionFile(file?.data, pages);
+      if (version) return version;
+    }
+  } catch (error) {
+    if (checkVersionMatch) throw error;
+  }
+  if (checkVersionMatch) core.warning('Target branch version unavailable. Checking only for nonempty Roadmaps.');
+  return null;
 }
 
 function cell(text) {
@@ -557,19 +604,22 @@ function cell(text) {
     .replace(/:\/\/|www\./gi, '\u200b$&\u200b').replace(/[\\|[\]`*_~]/g, '\\$&');
 }
 
-function renderComment({issues, invalid, roadmaps, missing}, version, workflow, runUrl) {
+function renderComment({issues, invalid, roadmaps, missing, mismatches, targetVersion: version}, pr, labelState) {
+  const {pull, workflow, runUrl} = pr;
   const lines = [
     marker,
-    `### ${invalid.size || missing ? '🔴' : '🟢'} Issue Roadmap check`,
+    `### ${invalid.size || missing || mismatches.size ? '🔴' : '🟢'} Issue Roadmap check`,
     '',
   ];
   if (invalid.size) {
     lines.push('For invalid links, use the canonical issue, remove the closing keyword, or re-triage the issue.', '');
   }
+  if (pull.merged && (missing || mismatches.size)) lines.push('This PR has been merged.', '');
   if (missing) {
-    lines.push(invalid.size ? 'Please set the Roadmap for issues marked "Not set".' :
+    lines.push(pull.merged || invalid.size || mismatches.size ? 'Please set the Roadmap for issues marked "Not set".' :
       'Please set the issue Roadmap before merging this PR.', '');
   }
+  if (mismatches.size) lines.push('Please update the Roadmaps marked "version mismatch" to match the target branch version.', '');
   if (!issues.size) {
     lines.push('No linked closing issues require a Roadmap.');
   } else {
@@ -578,7 +628,8 @@ function renderComment({issues, invalid, roadmaps, missing}, version, workflow, 
     for (const [id, issue] of issues) {
       const link = `[#${issue.number}](${issue.url})`;
       const reason = invalid.get(id);
-      const value = cell(reason ? `Invalid link (${reason})` : roadmaps.get(id) || 'Not set');
+      let value = cell(reason ? `Invalid link (${reason})` : roadmaps.get(id) || 'Not set');
+      if (mismatches.has(id)) value += ' (version mismatch)';
       const targetVersion = reason ? '—' : version;
       lines.push(`| ${link} ${cell(issue.title)} | ${value} |` + (version ? ` ${targetVersion} |` : ''));
     }
@@ -588,6 +639,7 @@ function renderComment({issues, invalid, roadmaps, missing}, version, workflow, 
   lines.push('',
     `**Note: To re-check after updating issue Roadmaps or status, rerun the ${workflowRef} workflow. ` +
     'Once it completes, refresh this page if this comment does not update automatically.**');
+  if (labelState) lines.push('', labelState);
   return lines.join('\n');
 }
 
@@ -607,7 +659,7 @@ async function stickyComment(github, repo, number) {
   return comment;
 }
 
-async function openPull(github, repo, number) {
+async function fetchPull(github, repo, number) {
   let pull;
   try {
     ({data: pull} = await github.rest.pulls.get({...repo, pull_number: number}));
@@ -615,15 +667,14 @@ async function openPull(github, repo, number) {
     if (error.status === 404) return null;
     throw error;
   }
-  if (pull?.state === 'closed') return null;
-  ensure(pull?.state === 'open', 'Invalid PR state.');
+  ensure(['open', 'closed'].includes(pull?.state) && typeof pull.merged === 'boolean', 'Invalid PR state.');
   ensure(nonempty(pull.head?.sha) && shaPattern.test(pull.head.sha), 'Invalid PR head SHA.');
   ensure(nonempty(pull.base?.ref), 'Invalid PR base ref.');
   return pull;
 }
 
 async function resolvePull(github, context, options) {
-  const {repository, suggestVersion} = options;
+  const {repository} = options;
   const {eventName, payload} = context;
   const number = eventNumber(context, options);
   if (!number) return null;
@@ -632,24 +683,31 @@ async function resolvePull(github, context, options) {
   const [owner, repoName] = repository.split('/');
   const repo = {owner, repo: repoName};
   configureRequests(github);
-  const isEligible = pr => pr !== null && (eventName === 'workflow_dispatch' || !/\[bot\]/i.test(pr.title));
-  const pull = await openPull(github, repo, number);
+  function isEligible(pr) {
+    if (!pr) return false;
+    const open = pr.state === 'open' && !pr.merged;
+    const merged = pr.state === 'closed' && pr.merged;
+    if (eventName === 'workflow_dispatch') return open || merged;
+    return !/\[bot\]/i.test(pr.title) && (payload.action === 'closed' ? merged : open);
+  }
+  const pull = await fetchPull(github, repo, number);
   if (!isEligible(pull)) return null;
 
   const invalidIssueLabels = parseInvalidIssueLabels(options.invalidIssueLabels);
   const workflow = nonempty(context.workflow) ? context.workflow : null;
   const runUrl = positive(context.runId) ? `https://github.com/${repository}/actions/runs/${context.runId}` : null;
   return {
-    github, repo, repository, number, pull, eventName, payload, suggestVersion, workflow, runUrl,
+    github, repo, repository, number, pull, eventName, payload, workflow, runUrl,
+    suggestVersion: booleanInput(options.suggestVersion, 'suggest-version'),
+    checkVersionMatch: booleanInput(options.checkVersionMatch, 'check-version-match'),
     invalidIssueLabels, includeLabels: invalidIssueLabels.length > 0,
     missingRoadmapLabel: parseMissingRoadmapLabel(options.missingRoadmapLabel),
     async stillCurrent() {
       // The default workflow does not start a replacement run for a push.
-      this.revalidatedPull ??= await openPull(github, repo, number);
-      const current = this.revalidatedPull;
-      if (!isEligible(current) || current.base.ref !== pull.base.ref || current.body !== pull.body) return null;
-      if (this.missingRoadmapLabel) findPrLabel(current, this.missingRoadmapLabel);
-      return current;
+      const current = await fetchPull(github, repo, number);
+      if (!isEligible(current) || current.state !== pull.state || current.merged !== pull.merged ||
+          current.base.ref !== pull.base.ref || current.body !== pull.body) return null;
+      return {existingLabel: this.missingRoadmapLabel && findPrLabel(current, this.missingRoadmapLabel)};
     },
   };
 }
@@ -664,7 +722,8 @@ async function findClosingIssues(pr, comment, wait) {
   }
   // Even a nonempty list can be missing new links or still contain removed ones.
   const changes = payload.changes ?? {};
-  const linksMayHaveChanged = payload.action === 'opened' ||
+  const justMerged = payload.action === 'closed' && !issues.size;
+  const linksMayHaveChanged = justMerged || payload.action === 'opened' ||
     (payload.action === 'edited' && (Object.hasOwn(changes, 'body') || Object.hasOwn(changes, 'base')));
   if (eventName !== 'pull_request_target' || !linksMayHaveChanged ||
       (!comment && !closingKeyword.test(pull.body ?? ''))) {
@@ -674,7 +733,7 @@ async function findClosingIssues(pr, comment, wait) {
   for (const [attempt, delay] of [2000, 4000, 8000, 16000].entries()) {
     await wait(delay);
     ({issues} = await closingIssues(pr));
-    if (issues.size || (attempt === 0 && !hasBodyClosingReference(pull.body, pr.repository))) break;
+    if (justMerged || issues.size || (attempt === 0 && !hasBodyClosingReference(pull.body, pr.repository))) break;
   }
   return issues;
 }
@@ -688,21 +747,27 @@ async function queryRoadmaps(getOctokit, options, project, ids) {
   return readRoadmaps(client, project, ids);
 }
 
-async function syncStickyComment(pr, comment, result) {
-  if (!comment && !result.invalid.size && !result.missing) return {skipped: false};
-  const {github, repo, number, pull, suggestVersion, workflow, runUrl} = pr;
-  const version = result.roadmaps.size && suggestVersion.toLowerCase() === 'true' ?
-    await suggestedVersion(github, repo, pull) : null;
-  const body = renderComment(result, version, workflow, runUrl);
-  if (body === comment?.body) return {skipped: false};
-  if (!await pr.stillCurrent()) return {skipped: true};
+async function evaluateRoadmaps(pr, core, comment, issues, invalid, roadmaps) {
+  const missing = [...roadmaps.values()].some(value => !value);
+  const showVersion = pr.suggestVersion && (comment || invalid.size || missing);
+  const targetVersion = roadmaps.size && (pr.checkVersionMatch || showVersion) ?
+    await readTargetVersion(pr, core) : null;
+  const mismatches = new Set();
+  if (pr.checkVersionMatch && targetVersion) {
+    for (const [id, value] of roadmaps) {
+      if (value && value !== targetVersion) mismatches.add(id);
+    }
+  }
+  return {issues, invalid, roadmaps, missing, mismatches, targetVersion};
+}
+
+async function syncStickyComment({github, repo, number}, comment, body) {
   if (comment) {
     await github.rest.issues.updateComment({...repo, comment_id: comment.id, body});
   } else {
     // A timed-out createComment may have succeeded; never retry it into a duplicate comment.
     await github.rest.issues.createComment({...repo, issue_number: number, body, request: {retries: 0}});
   }
-  return {skipped: false};
 }
 
 function findPrLabel({labels}, target) {
@@ -712,54 +777,84 @@ function findPrLabel({labels}, target) {
   return labels.find(label => label.name.toLowerCase() === name)?.name ?? null;
 }
 
-async function syncMissingRoadmapLabel(pr, missing) {
+function labelStateMarker({missingRoadmapLabel, checkVersionMatch}, project, result) {
+  const {invalid, roadmaps, mismatches, targetVersion} = result;
+  const issues = [...result.issues].map(([id, issue]) => {
+    const value = roadmaps.get(id) ?? null;
+    let status = value ? 'ok' : 'missing';
+    if (invalid.has(id)) status = 'invalid';
+    else if (mismatches.has(id)) status = 'mismatch';
+    return [issue.number, status, value];
+  }).sort(([a], [b]) => a - b);
+  const state = {project, label: missingRoadmapLabel.toLowerCase(), checkVersionMatch,
+    targetVersion: checkVersionMatch ? targetVersion : null, issues};
+  // Keep the JSON inside a single HTML comment.
+  const json = JSON.stringify(state).replaceAll('--', '\\u002d\\u002d')
+    .replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+  return `<!-- roadmap-label-state:v1:${json} -->`;
+}
+
+async function syncMissingRoadmapLabel(pr, existing, comment, labelState) {
   const {github, repo, number, missingRoadmapLabel: label} = pr;
-  if (!label || Boolean(findPrLabel(pr.revalidatedPull ?? pr.pull, label)) === missing) return {skipped: false};
-  const current = await pr.stillCurrent();
-  if (!current) return {skipped: true};
-  const existing = findPrLabel(current, label);
-  if (missing && !existing) await github.rest.issues.addLabels({...repo, issue_number: number, labels: [label]});
-  if (!missing && existing) {
+  if (labelState && !existing) {
+    // Respect a manual removal until the failure state or label configuration changes.
+    if (comment?.body.includes(labelState)) return;
+    await github.rest.issues.addLabels({...repo, issue_number: number, labels: [label]});
+  }
+  if (!labelState && existing) {
     try {
       await github.rest.issues.removeLabel({...repo, issue_number: number, name: existing});
     } catch (error) {
       if (error.status !== 404) throw error;
     }
   }
-  return {skipped: false};
 }
 
-function reportResult(core, {issues, invalid, missing}) {
+async function syncFeedback(pr, project, comment, result) {
+  const label = pr.missingRoadmapLabel;
+  const existing = label && findPrLabel(pr.pull, label);
+  const needsLabel = result.missing || result.mismatches.size > 0;
+  const labelState = label && needsLabel ? labelStateMarker(pr, project, result) : null;
+  const body = comment || result.invalid.size || needsLabel ? renderComment(result, pr, labelState) : null;
+  const writeComment = body && body !== comment?.body;
+  if (!writeComment && (!label || Boolean(existing) === needsLabel)) return true;
+
+  const current = await pr.stillCurrent();
+  if (!current) return false;
+  // Publish the marker only after label synchronization succeeds.
+  if (label) await syncMissingRoadmapLabel(pr, current.existingLabel, comment, labelState);
+  if (writeComment) await syncStickyComment(pr, comment, body);
+  return true;
+}
+
+function reportResult(core, {issues, invalid, missing, mismatches}) {
   const failures = [];
   if (invalid.size) failures.push('Invalid closing issue links. See the PR comment for details.');
   if (missing) failures.push('One or more linked closing issues need a Roadmap.');
+  if (mismatches.size) failures.push('One or more Roadmaps do not match the target branch version.');
   if (!failures.length) return issues.size ? 'passed' : 'no_issues';
   core.setFailed(failures.join(' '));
-  return invalid.size ? 'invalid_issue' : 'missing';
+  if (invalid.size) return 'invalid_issue';
+  return missing ? 'missing' : 'version_mismatch';
 }
 
 async function run({github, getOctokit, context, core, options, wait = sleep}) {
-  // 1. Resolve the event to an eligible open PR.
+  // 1. Resolve the event to an eligible open or merged PR.
   const pr = await resolvePull(github, context, options);
   if (!pr) return 'skipped';
 
   // 2. Validate check settings and load any existing reminder comment.
   const project = parseProject(options.projectUrl);
-  ensure(/^(true|false)$/i.test(pr.suggestVersion), 'Invalid suggest-version.');
   const comment = await stickyComment(github, pr.repo, pr.number);
 
   // 3. Classify the merged closing issues and check Roadmaps only for valid links.
   const issues = await findClosingIssues(pr, comment, wait);
   const {invalid, roadmapIds} = await classifyIssues(pr, issues);
   const roadmaps = await queryRoadmaps(getOctokit, options, project, roadmapIds);
-  const missing = [...roadmaps.values()].some(value => !value);
-  const result = {issues, invalid, roadmaps, missing};
+  const result = await evaluateRoadmaps(pr, core, comment, issues, invalid, roadmaps);
 
-  // 4. Sync the sticky comment before reporting link and Roadmap failures.
-  if (pr.missingRoadmapLabel) findPrLabel(pr.pull, pr.missingRoadmapLabel);
-  const synced = await syncStickyComment(pr, comment, result);
-  if (synced.skipped) return 'skipped';
-  if ((await syncMissingRoadmapLabel(pr, result.missing)).skipped) return 'skipped';
+  // 4. Revalidate once before syncing the label and sticky comment.
+  if (!await syncFeedback(pr, project, comment, result)) return 'skipped';
   return reportResult(core, result);
 }
 
